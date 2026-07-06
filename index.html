@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>WebGL Terrain Explorer</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #1a1a2e;
+            color: #ddd;
+            font-family: 'Segoe UI', Tahoma, sans-serif;
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+        }
+        #canvasWrap {
+            flex: 1;
+            position: relative;
+        }
+        #glcanvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: crosshair;
+        }
+        #hud {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(0,0,0,0.55);
+            padding: 6px 12px;
+            border-radius: 4px;
+            font-size: 13px;
+            pointer-events: none;
+        }
+        #hint {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            background: rgba(0,0,0,0.45);
+            padding: 5px 10px;
+            border-radius: 4px;
+            font-size: 12px;
+            pointer-events: none;
+            color: #aaa;
+        }
+        #panel {
+            width: 240px;
+            background: #16213e;
+            padding: 14px;
+            overflow-y: auto;
+            border-left: 1px solid #333;
+            font-size: 13px;
+        }
+        #panel h3 {
+            color: #7ec8e3;
+            margin: 12px 0 6px;
+            font-size: 13px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+        #panel h3:first-child { margin-top: 0; }
+        .ctrl {
+            margin-bottom: 8px;
+        }
+        .ctrl label {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 2px;
+            font-size: 12px;
+            color: #aaa;
+        }
+        .ctrl label span { color: #7ec8e3; font-weight: bold; }
+        .ctrl input[type="range"] {
+            width: 100%;
+            accent-color: #7ec8e3;
+        }
+        .modeBtn {
+            display: inline-block;
+            padding: 5px 10px;
+            margin: 2px;
+            background: #0f3460;
+            border: 1px solid #444;
+            color: #ccc;
+            border-radius: 3px;
+            cursor: pointer;
+            font-size: 12px;
+        }
+        .modeBtn.active {
+            background: #1a8fdd;
+            color: #fff;
+            border-color: #1a8fdd;
+        }
+    </style>
+</head>
+<body>
+    <div id="canvasWrap">
+        <canvas id="glcanvas"></canvas>
+        <div id="hud"></div>
+        <div id="hint">Click canvas to capture mouse &nbsp;|&nbsp; WASD: move &nbsp;|&nbsp; Space/Shift: up/down &nbsp;|&nbsp; Mouse/Arrows: look &nbsp;|&nbsp; Q/E: roll &nbsp;|&nbsp; 1/2/3: shading &nbsp;|&nbsp; R: reset</div>
+    </div>
+
+    <div id="panel">
+        <h3>Shading Mode</h3>
+        <div>
+            <button class="modeBtn" onclick="mode=0; updBtns()">1 Wire</button>
+            <button class="modeBtn" onclick="mode=1; updBtns()">2 Flat</button>
+            <button class="modeBtn active" onclick="mode=2; updBtns()">3 Smooth</button>
+        </div>
+
+        <h3>View Bounds</h3>
+        <div class="ctrl">
+            <label>Near <span id="sNearV">0.100</span></label>
+            <input type="range" id="sNear" min="0.01" max="2" step="0.01" value="0.1">
+        </div>
+        <div class="ctrl">
+            <label>Far <span id="sFarV">120.000</span></label>
+            <input type="range" id="sFar" min="10" max="300" step="1" value="120">
+        </div>
+        <div class="ctrl">
+            <label>Left <span id="sLeftV">-0.120</span></label>
+            <input type="range" id="sLeft" min="-0.5" max="-0.01" step="0.005" value="-0.12">
+        </div>
+        <div class="ctrl">
+            <label>Right <span id="sRightV">0.120</span></label>
+            <input type="range" id="sRight" min="0.01" max="0.5" step="0.005" value="0.12">
+        </div>
+        <div class="ctrl">
+            <label>Bottom <span id="sBottomV">-0.080</span></label>
+            <input type="range" id="sBottom" min="-0.4" max="-0.01" step="0.005" value="-0.08">
+        </div>
+        <div class="ctrl">
+            <label>Top <span id="sTopV">0.080</span></label>
+            <input type="range" id="sTop" min="0.01" max="0.4" step="0.005" value="0.08">
+        </div>
+
+        <h3>Movement</h3>
+        <div class="ctrl">
+            <label>Speed <span id="sSpeedV">5.000</span></label>
+            <input type="range" id="sSpeed" min="1" max="20" step="0.5" value="5">
+        </div>
+
+        <h3>Controls</h3>
+        <p style="font-size:11px; color:#888; line-height:1.5;">
+            <b>WASD</b> - Move (follows view)<br>
+            <b>Space / Shift</b> - Up / Down<br>
+            <b>Mouse</b> - Look (click to lock)<br>
+            <b>Arrow keys</b> - Pitch &amp; Yaw<br>
+            <b>Q / E</b> - Roll<br>
+            <b>1 / 2 / 3</b> - Wire / Flat / Smooth<br>
+            <b>R</b> - Reset camera<br>
+            <b>ESC</b> - Release mouse
+        </p>
+    </div>
+
+    <script src="webgl-utils.js"></script>
+    <script src="initShaders.js"></script>
+    <script src="common.js"></script>
+    <script src="scene.js"></script>
+    <script>
+        function updBtns() {
+            var btns = document.querySelectorAll('.modeBtn');
+            btns.forEach(function(b, i) {
+                var m = parseInt(b.textContent);
+                b.classList.toggle('active', m === (mode + 1));
+            });
+        }
+    </script>
+</body>
+</html>
