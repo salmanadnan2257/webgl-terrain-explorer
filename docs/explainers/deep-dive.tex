@@ -1,0 +1,2173 @@
+% explainer-source-hash: a3bb7f32e97f866a976a1f79407f118362640fc55ab8693e962f95ccf9aec85a
+% explainer-source-commit: a2ca3fefcd2a1e91f0c32e080f5ab11cc03c0960
+% explainer-generated: 2026-07-16
+% Regenerate with /explain-all (see WIRING.md). Do not edit this stamp by hand:
+% it is how the toolchain knows whether this document still matches the code.
+\documentclass[11pt,a4paper]{article}
+\input{preamble}
+\begin{document}
+
+% listings ships no GLSL and no JavaScript definition. Define both here, from the
+% C base, rather than mislabelling them as C or Java.
+\lstdefinelanguage{GLSL}[]{C}{
+  morekeywords={attribute,uniform,varying,precision,mediump,highp,lowp,
+                vec2,vec3,vec4,mat2,mat3,mat4,sampler2D,in,out,inout,discard},
+  morekeywords=[2]{normalize,dot,cross,reflect,mix,clamp,max,min,pow,length,
+                   gl_Position,gl_FragColor,gl_FragCoord},
+  keywordstyle=[2]\color{accent},
+  sensitive=true,
+  morecomment=[l]{//}, morecomment=[s]{/*}{*/},
+}
+\lstdefinelanguage{JavaScript}{
+  keywords={var,let,const,function,return,if,else,for,while,do,break,continue,
+            new,this,typeof,instanceof,in,of,null,undefined,true,false,switch,
+            case,default,throw,try,catch,finally,delete,void},
+  morekeywords=[2]{Math,Float32Array,Array,console,document,window,gl,
+                   requestAnimationFrame,parseFloat,parseInt},
+  keywordstyle=[2]\color{accent},
+  sensitive=true,
+  morecomment=[l]{//}, morecomment=[s]{/*}{*/},
+  morestring=[b]", morestring=[b]', morestring=[b]`,
+}
+
+\begin{titlepage}
+\centering
+\vspace*{2.5cm}
+{\Huge\bfseries\color{inkblue} WebGL Terrain Explorer\par}
+\vspace{0.6cm}
+{\Large\color{accent} Deep Dive\par}
+\vspace{1.2cm}
+{\large A first-person low-poly landscape written in raw WebGL 1.0,\\
+with no engine and no libraries.\par}
+\vspace{2cm}
+\begin{minipage}{0.82\textwidth}
+\begin{keyidea}{Who this document is for}
+Someone who has never written a shader, never multiplied a matrix on purpose,
+and has no idea what a GPU actually does with a list of numbers. Every technical
+term is defined at the point it first matters. Nothing is assumed.
+
+By the end you should be able to open \file{scene.js}, point at any line, and say
+what it does and why it is there.
+\end{keyidea}
+\end{minipage}
+\vfill
+{\small Built from the source tree of \file{webgl-terrain-explorer}.\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{What this project is}
+
+\file{webgl-terrain-explorer} is a single web page that draws a small, hilly,
+explorable island and lets you walk around it in first person. There are rolling
+hills, six trees, three houses, three boulders, a wall around the edge, a
+gradient sky, and a sheet of animated water sitting in the valleys. You steer
+with the mouse and the \code{WASD} keys, and you can flip between three ways of
+drawing the same scene: wireframe, flat, and smooth.
+
+The point of it is not the island. The point is that \textbf{nothing is imported}.
+There is no game engine, no three.js, no gl-matrix, no model files, no texture
+images. Every triangle in the scene is computed by JavaScript arithmetic when the
+page loads, every matrix is written out by hand, and the code that runs on the
+graphics card was typed into a string literal in \file{scene.js}. It was built as
+a Computer Graphics course project, and it is best understood as a working
+exhibit of the graphics pipeline with the lid off.
+
+\begin{keyidea}{The one-sentence summary}
+A program that manufactures a landscape out of sine waves, then hand-builds the
+matrices needed to look at it, then hands the result to the graphics card along
+with a short program telling the card how to colour it.
+\end{keyidea}
+
+\subsection{What it is not}
+
+It is a course project, and it is honest about being one. It is not a game (there
+are no objectives and no collision with anything but the ground), not a
+renderer you would ship (the whole scene is hardcoded in one 961-line file), and
+not optimised (it does per-frame work that a production renderer would have
+moved to the GPU on day one). Several of these limits are called out in the
+project's own README, and this document confirms them; several more are not in
+the README, and this document finds them.
+
+% =====================================================================
+\section{First, what a GPU actually does}
+
+Everything else in this document depends on this section. If you already know
+what a fragment shader is, skip to section 3.
+
+\subsection{The problem}
+
+Your screen is a grid of coloured dots. A scene is a pile of triangles floating
+in 3D space. Drawing the scene means deciding, for every one of roughly two
+million dots, what colour it should be, and doing that sixty times a second. A
+general-purpose processor cannot do that arithmetic fast enough, because it does
+a few things very quickly one after another. A graphics card can, because it does
+one thing to thousands of items simultaneously.
+
+\begin{jargon}{GPU (Graphics Processing Unit)}
+A second processor in your computer, specialised for doing the \emph{same small
+calculation} to a very large number of items at once. A CPU is a few very fast,
+very clever workers. A GPU is thousands of slow, simple workers who must all
+perform the same step at the same time. Graphics happens to be exactly that shape
+of problem: every dot on screen needs the same colour calculation, just with
+different inputs.
+\end{jargon}
+
+\begin{jargon}{WebGL}
+A way for JavaScript running in a web page to talk to the GPU. It is a browser
+binding of an existing standard called OpenGL~ES~2.0, which is the graphics
+interface used on mobile phones. This project uses \textbf{WebGL 1.0}, the older
+and more widely supported of the two versions. That choice explains several
+things that look primitive later on: no vertex array objects, no instancing, and
+a shader language with no integer loops worth using.
+\end{jargon}
+
+\subsection{The pipeline}
+
+You do not tell the GPU ``draw a tree''. You give it a long flat list of numbers
+and a small program, and the GPU runs that program over the numbers in a fixed
+sequence of stages. That fixed sequence is called the \textbf{pipeline}, and it
+is the single most important idea in this document.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=6mm]
+\node[store] (buf) {Vertex buffers\\{\scriptsize a flat list of floats}\\{\scriptsize living in GPU memory}};
+\node[box, right=10mm of buf, fill=accent!12] (vs) {\textbf{Vertex shader}\\{\scriptsize YOUR code}\\{\scriptsize runs once per vertex}};
+\node[box, right=8mm of vs] (asm) {Primitive\\assembly\\{\scriptsize groups vertices}\\{\scriptsize into triangles}};
+\node[box, right=8mm of asm] (clip) {Clip \&\\cull\\{\scriptsize throw away what}\\{\scriptsize you cannot see}};
+\node[box, below=12mm of clip] (rast) {Rasterizer\\{\scriptsize which pixels does}\\{\scriptsize this triangle cover?}};
+\node[box, left=8mm of rast, fill=accent!12] (fs) {\textbf{Fragment shader}\\{\scriptsize YOUR code}\\{\scriptsize runs once per pixel}};
+\node[box, left=8mm of fs] (depth) {Depth test\\\& blend\\{\scriptsize is it hidden?}\\{\scriptsize is it see-through?}};
+\node[store, left=10mm of depth] (fb) {Framebuffer\\{\scriptsize the image}\\{\scriptsize you see}};
+
+\draw[flow] (buf) -- (vs);
+\draw[flow] (vs) -- (asm);
+\draw[flow] (asm) -- (clip);
+\draw[flow] (clip) -- (rast);
+\draw[flow] (rast) -- (fs);
+\draw[flow] (fs) -- (depth);
+\draw[flow] (depth) -- (fb);
+
+\node[lbl, above=1mm of vs] {you write this};
+\node[lbl, below=1mm of fs] {you write this};
+\node[lbl, above=1mm of asm] {fixed};
+\node[lbl, above=1mm of clip] {fixed};
+\node[lbl, above=1mm of rast] {fixed};
+\node[lbl, above=1mm of depth] {fixed};
+
+\begin{scope}[on background layer]
+\node[fit=(vs), draw=accent, thick, rounded corners, inner sep=3mm] {};
+\node[fit=(fs), draw=accent, thick, rounded corners, inner sep=3mm] {};
+\end{scope}
+\end{tikzpicture}}
+\caption{The WebGL 1.0 pipeline. Only the two boxed stages are programmable. Everything
+else is hardware behaviour you configure but cannot rewrite. This project writes four
+different pairs of the two boxed stages.}
+\end{figure}
+
+Read that diagram as an assembly line:
+
+\begin{enumerate}
+\item \textbf{Vertex buffers.} You upload a flat array of floats to the GPU once.
+For this project that array is things like ``x, y, z, x, y, z, \dots'' for
+thousands of corners.
+\item \textbf{Vertex shader.} A tiny program \emph{you} write, which the GPU runs
+once for every corner, all corners at the same time. Its job is to decide where
+on the screen that corner lands. It must set a special output called
+\code{gl\_Position}.
+\item \textbf{Primitive assembly.} The GPU takes your vertices three at a time and
+calls each group a triangle.
+\item \textbf{Clip and cull.} Triangles entirely outside the screen are discarded.
+Triangles facing away from you can also be discarded (section~\ref{sec:winding},
+which is where this project has a real bug).
+\item \textbf{Rasterizer.} For each surviving triangle, the hardware works out
+which screen pixels it covers. Each covered pixel becomes a \textbf{fragment}.
+\item \textbf{Fragment shader.} A tiny program \emph{you} write, which the GPU
+runs once for every fragment. Its job is to decide the colour. It must set
+\code{gl\_FragColor}.
+\item \textbf{Depth test and blend.} The GPU checks whether something closer was
+already drawn here, and mixes in transparency.
+\item \textbf{Framebuffer.} The finished image.
+\end{enumerate}
+
+\begin{jargon}{Vertex}
+A corner of a triangle. Not just a position: a vertex is a \emph{bundle} of
+values travelling together. In this project every vertex carries a position, a
+normal, and a colour.
+\end{jargon}
+
+\begin{jargon}{Fragment}
+A candidate pixel. The rasterizer produces one fragment for each pixel a triangle
+covers. It is called a fragment rather than a pixel because it might not survive:
+something closer may hide it, so it never reaches the screen.
+\end{jargon}
+
+\begin{jargon}{Shader}
+A small program that runs on the GPU. Despite the name, a shader does not
+necessarily have anything to do with shade or shadow. Vertex shaders move points;
+fragment shaders pick colours.
+\end{jargon}
+
+\begin{jargon}{GLSL (OpenGL Shading Language)}
+The language shaders are written in. It looks like C with built-in vector types
+(\code{vec3}, \code{vec4}), matrix types (\code{mat4}), and maths functions
+(\code{dot}, \code{cross}, \code{normalize}, \code{reflect}). In this project the
+GLSL lives inside JavaScript backtick strings in \file{scene.js} and is compiled
+by the browser at page load.
+\end{jargon}
+
+\subsection{The three ways data reaches a shader}
+
+This trips up every beginner, so it gets its own diagram. There are exactly three
+channels, and which one you use depends on how often the value changes.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+% Explicit coordinates: relative placement put the varying box on top of the
+% fragment shader box and the labels on top of everything else.
+\begin{tikzpicture}[x=1cm, y=1cm]
+\node[extbox, text width=24mm] (js)   at (0,0)      {JavaScript\\(\file{scene.js})};
+\node[box, text width=34mm]    (attr) at (6,2.4)    {\textbf{attribute}\\{\scriptsize different for every vertex}};
+\node[box, text width=34mm]    (unif) at (6,-0.8)   {\textbf{uniform}\\{\scriptsize same for the whole draw call}};
+\node[box, text width=20mm]    (vsh)  at (11.5,2.4) {Vertex\\shader};
+\node[box, text width=20mm]    (fsh)  at (11.5,-2.8){Fragment\\shader};
+\node[box, fill=accent!12, text width=36mm] (vary) at (16.2,-0.2)
+  {\textbf{varying}\\{\scriptsize vertex shader writes it,}\\{\scriptsize hardware blends it,}\\{\scriptsize fragment shader reads it}};
+
+\draw[flow] (js) -- node[lbl, above, pos=0.55] {\code{vertexAttribPointer}} (attr);
+\draw[flow] (js) -- node[lbl, below, pos=0.55] {\code{uniform3fv}} (unif);
+\draw[flow] (attr) -- (vsh);
+\draw[flow] (unif) -- (vsh);
+\draw[flow] (unif) -- (fsh);
+\draw[flow] (vsh)  to[out=0,in=90]  (vary);
+\draw[flow] (vary) to[out=-90,in=0] (fsh);
+
+\node[lbl, below=2mm of vary, text width=44mm, align=center]
+  {this blending step is the whole trick behind smooth shading};
+\end{tikzpicture}}
+\caption{The three data channels. \code{attribute} is per-vertex input,
+\code{uniform} is per-draw-call constant, \code{varying} is the vertex shader
+talking to the fragment shader through the rasterizer.}
+\end{figure}
+
+\begin{jargon}{attribute}
+Per-vertex input. Read from a buffer. One value per corner. In this project:
+\code{aPos} (position), \code{aNorm} (normal), \code{aCol} (colour).
+\end{jargon}
+
+\begin{jargon}{uniform}
+A constant for the entire draw call. Same value for every vertex and every
+fragment. In this project: the matrices \code{uMV}, \code{uP}, \code{uNorm}, and
+the lighting settings \code{uLightDir}, \code{uFogCol}, \code{uFogNear},
+\code{uFogFar}.
+\end{jargon}
+
+\begin{jargon}{varying (and interpolation)}
+A value the vertex shader writes and the fragment shader reads. It cannot be
+passed straight through, because there are three vertices and potentially
+thousands of fragments between them. So the hardware \textbf{interpolates}: a
+fragment two thirds of the way from corner A to corner B receives a value two
+thirds of the way from A's value to B's value. This automatic blending is free,
+it happens whether you want it or not, and it is the mechanism that makes smooth
+shading possible.
+\end{jargon}
+
+% =====================================================================
+\section{The shape of the codebase}
+
+\subsection{Files}
+
+Five files, no build step, no package manager, no dependencies.
+
+\begin{figure}[H]
+\centering
+\begin{forest} dirtree
+[webgl-terrain-explorer/
+  [index.html {\rmfamily\itshape\, canvas, HUD, slider panel, script tags}]
+  [scene.js {\rmfamily\itshape\, 961 lines: everything that matters}]
+  [common.js {\rmfamily\itshape\, hand-rolled vec3 and mat4 maths}]
+  [initShaders.js {\rmfamily\itshape\, compile + link helper, 28 lines}]
+  [webgl-utils.js {\rmfamily\itshape\, context creation fallback, 43 lines}]
+  [README.md]
+  [LICENSE]
+  [docs/
+    [screenshots/
+      [app.png]
+    ]
+    [explainers/
+      [deep-dive.tex {\rmfamily\itshape\, this document}]
+      [brief.tex]
+    ]
+  ]
+]
+\end{forest}
+\caption{The whole repository. There is no \file{package.json}, no
+\file{node\_modules}, and no build output, because there is nothing to build.}
+\end{figure}
+
+\subsection{How it starts}
+
+\file{index.html} loads the four scripts with plain \code{<script src>} tags, in
+this order, and the order is load-bearing:
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=5mm]
+\node[box] (a) {\file{webgl-utils.js}\\{\scriptsize defines \code{WebGLUtils}}};
+\node[box, right=of a] (b) {\file{initShaders.js}\\{\scriptsize defines \code{initShaders}}};
+\node[box, right=of b] (c) {\file{common.js}\\{\scriptsize defines \code{v3*}, \code{m4*}}};
+\node[box, right=of c] (d) {\file{scene.js}\\{\scriptsize defines everything else,}\\{\scriptsize sets \code{window.onload = init}}};
+\node[box, right=of d, fill=accent!12] (e) {inline script\\{\scriptsize defines \code{updBtns()}}};
+\node[dec, right=of e] (f) {page\\load\\done};
+\node[box, below=10mm of f] (g) {\code{init()} runs};
+
+\draw[flow] (a)--(b); \draw[flow] (b)--(c); \draw[flow] (c)--(d);
+\draw[flow] (d)--(e); \draw[flow] (e)--(f); \draw[flow] (f)--(g);
+\end{tikzpicture}}
+\caption{Load order. Everything is a global. \code{scene.js} calls functions from
+the three files before it, so they must be parsed first.}
+\end{figure}
+
+There are no modules and no namespaces. Every function and variable in every file
+is a global on \code{window}. That is why \file{index.html} can write
+\code{onclick="mode=0; updBtns()"} directly in a button attribute and have it
+reach into \file{scene.js}, and why \file{scene.js} can call \code{updBtns()}
+even though that function is defined in a different file, further down the page.
+
+\begin{keyidea}{Why the \code{updBtns} call works despite looking broken}
+\file{scene.js} loads \emph{before} the inline script that defines
+\code{updBtns()}, and its \code{setupInput} function calls \code{updBtns()}.
+This is not a bug, but only by luck of timing: \code{setupInput} does not
+\emph{call} \code{updBtns} at load time, it only mentions it inside a keyboard
+handler. By the time a key is actually pressed, the whole page has parsed and
+\code{updBtns} exists. The lookup happens at call time, not at parse time.
+\end{keyidea}
+
+% =====================================================================
+\section{The maths layer: \file{common.js}}
+
+176 lines of hand-written vector and matrix arithmetic. No library. This file is
+the project's proof that the author knows what \code{gl-matrix} would have been
+doing for him.
+
+\subsection{Vectors}
+
+Vectors are plain JavaScript arrays of three numbers. \code{v3add}, \code{v3sub},
+\code{v3scale}, \code{v3dot}, \code{v3cross}, \code{v3len}, \code{v3norm}.
+
+Two of these do the heavy lifting throughout the project, and both deserve a
+definition.
+
+\begin{jargon}{Dot product}
+\code{v3dot(a,b)} multiplies matching components and adds them up. Geometrically
+it answers ``how much do these two directions agree?''. For two unit-length
+vectors it is $1$ when they point the same way, $0$ when perpendicular, $-1$ when
+opposite. This single fact is the entire basis of diffuse lighting: a surface
+facing the light is bright, a surface edge-on to the light is dark.
+\end{jargon}
+
+\begin{jargon}{Cross product}
+\code{v3cross(a,b)} produces a vector \emph{perpendicular to both} inputs. Given
+two edges of a triangle, the cross product gives the direction the triangle
+faces. That is how every flat normal in this project is computed. Crucially, the
+cross product is \textbf{not} commutative: \code{v3cross(a,b)} points the exact
+opposite way from \code{v3cross(b,a)}. Getting that order wrong flips a surface
+inside out, which is precisely what happens in section~\ref{sec:winding}.
+\end{jargon}
+
+\begin{jargon}{Normalize}
+\code{v3norm(a)} scales a vector to length 1 while keeping its direction. Lighting
+maths assumes unit-length directions; if they are not, the dot product returns
+the wrong brightness. Note the guard: if the length is below $10^{-8}$ it returns
+\code{[0,0,0]} rather than dividing by zero. This guard matters later, at the
+poles of the sphere.
+\end{jargon}
+
+\subsection{Matrices, and the column-major trap}
+
+\begin{jargon}{Matrix, and why 4x4 for 3D}
+A matrix is a grid of numbers that encodes a transformation: a rotation, a
+scaling, a move, or any combination. Multiplying a point by the matrix applies the
+transformation. 3D needs $4\times4$ rather than $3\times3$ because a $3\times3$
+matrix cannot express a \emph{translation} (a move). The fourth row and column
+are a bookkeeping trick, called homogeneous coordinates, that makes moving and
+perspective expressible as multiplication.
+\end{jargon}
+
+The matrices here are \code{Float32Array}s of 16 numbers, stored
+\textbf{column-major}. This is the single most confusing thing in the file.
+
+\begin{keyidea}{Column-major, concretely}
+The 16 numbers are stored one column at a time, not one row at a time. So index
+\code{m[12]}, \code{m[13]}, \code{m[14]} are \emph{not} the bottom row: they are
+the top three entries of the \emph{fourth column}, which is where the translation
+lives. This is why \code{m4translate} writes exactly those three slots. WebGL
+requires column-major, which is why the code is written this way even though it
+reads backwards.
+\end{keyidea}
+
+\begin{lstlisting}[language=JavaScript, caption={\file{common.js}: translation writes the fourth column, not the bottom row.}]
+function m4translate(tx, ty, tz) {
+    var r = m4();
+    r[12] = tx; r[13] = ty; r[14] = tz;
+    return r;
+}
+\end{lstlisting}
+
+Laid out as the mathematician would write it, with the array index in each slot:
+
+\begin{figure}[H]
+\centering
+$\left[ \begin{array}{cccc}
+m_{0} & m_{4} & m_{8}  & m_{12} \\
+m_{1} & m_{5} & m_{9}  & m_{13} \\
+m_{2} & m_{6} & m_{10} & m_{14} \\
+m_{3} & m_{7} & m_{11} & m_{15}
+\end{array} \right]$
+\hspace{1.4cm}
+$\left[ \begin{array}{cccc}
+1 & 0 & 0 & t_x \\
+0 & 1 & 0 & t_y \\
+0 & 0 & 1 & t_z \\
+0 & 0 & 0 & 1
+\end{array} \right]$
+\caption{Left: where each array index sits. Right: a translation matrix. The
+translation occupies the \emph{right-hand column}, which is array slots 12, 13, 14.}
+\end{figure}
+
+\code{m4mul(a,b)} is the standard triple loop, and its indexing
+(\code{a[k*4+row] * b[c*4+k]}) is exactly the column-major convention worked out
+by hand.
+
+\subsection{What is actually used, and what is not}
+\label{sec:dead}
+
+The README says two matrix functions are never called. That understates it
+considerably. Counting every reference in \file{scene.js}:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Function} & \textbf{Uses in \file{scene.js}} & \textbf{Status} \\
+\midrule
+\code{v3norm}      & 17 & core \\
+\code{v3sub}       & 12 & core \\
+\code{v3scale}     & 10 & core \\
+\code{v3add}       & 8  & core \\
+\code{v3cross}     & 8  & core \\
+\code{v3dot}       & 3  & core \\
+\code{m4translate} & 13 & core \\
+\code{m4mul}       & 4  & core \\
+\code{m4normalMatrix} & 2 & core \\
+\code{m4frustum}   & 1  & core \\
+\code{m4()}        & 2  & core \\
+\midrule
+\code{m4transpose} & 0 direct & reached only via \code{m4normalMatrix} \\
+\code{m4inverse}   & 0 direct & reached only via \code{m4normalMatrix} \\
+\code{v3len}       & 0 direct & reached only via \code{v3norm} \\
+\midrule
+\code{v3()}         & 0 & \textbf{dead} \\
+\code{v3negate}     & 0 & \textbf{dead} \\
+\code{rad()}        & 0 & \textbf{dead} \\
+\code{m4perspective}& 0 & \textbf{dead} \\
+\code{m4lookAt}     & 0 & \textbf{dead} \\
+\code{m4mulV}       & 0 & \textbf{dead} \\
+\code{m4rotX}       & 0 & \textbf{dead} \\
+\code{m4rotY}       & 0 & \textbf{dead} \\
+\code{m4rotZ}       & 0 & \textbf{dead} \\
+\code{m4scale}      & 0 & \textbf{dead} \\
+\bottomrule
+\end{tabular}
+\caption{Usage census of \file{common.js} from \file{scene.js}. Verified by
+counting literal occurrences in the source.}
+\end{table}
+
+\begin{honest}{The README undercounts the dead code by a factor of five}
+The README says: ``common.js fully implements two matrix-math functions that are
+never actually called anywhere in scene.js''. The real number is \textbf{ten}
+fully-implemented, never-called functions: \code{v3}, \code{v3negate},
+\code{rad}, \code{m4perspective}, \code{m4lookAt}, \code{m4mulV}, \code{m4rotX},
+\code{m4rotY}, \code{m4rotZ}, and \code{m4scale}.
+
+That is roughly 45 of \file{common.js}'s 176 lines that never execute. Two of
+them are genuinely interesting omissions, because they are the two the project
+deliberately refused to use:
+\begin{itemize}
+\item \code{m4lookAt} is the standard way to build a view matrix. The project
+builds its view matrix by hand in \code{getViewMat} instead. So this is not
+forgotten code; it is the road not taken, left in the file.
+\item \code{m4perspective} is the standard way to build a projection matrix.
+The project uses \code{m4frustum} instead, specifically so the six frustum bounds
+can be exposed as sliders. Same story.
+\end{itemize}
+The other eight (three rotation matrices, scale, negate, the \code{v3}
+constructor, the degree converter, the matrix-vector multiply) look like a maths
+library written to completeness before the scene was written, and then only
+partly needed. Defensible, but say so plainly rather than claiming ``two''.
+\end{honest}
+
+\subsection{The normal matrix}
+
+\begin{lstlisting}[language=JavaScript]
+function m4normalMatrix(modelView) {
+    return m4transpose(m4inverse(modelView));
+}
+\end{lstlisting}
+
+This is the one piece of \file{common.js} that looks like magic, so it is worth
+explaining properly.
+
+\begin{jargon}{Normal}
+A unit-length vector sticking straight out of a surface, perpendicular to it.
+It answers ``which way is this surface facing?''. Lighting is almost entirely a
+question of comparing the normal to the light direction.
+\end{jargon}
+
+\begin{keyidea}{Why normals need their own matrix}
+Intuitively you would transform a normal with the same matrix as the position.
+That is wrong whenever the transform scales unevenly. Squash a sphere flat and
+the surfaces tilt one way, but their normals tilt the \emph{other} way; transform
+the normals with the same matrix and they stop being perpendicular to the
+surface, and the lighting goes wrong. The matrix that keeps normals perpendicular
+is the \textbf{inverse transpose} of the model-view matrix. For this project's
+transforms (translations only, no scaling) the inverse transpose happens to make
+no difference, but the code does it correctly anyway.
+\end{keyidea}
+
+Note the \code{vec4(aNorm, 0.0)} in the shaders. The trailing zero is deliberate:
+it kills the translation column, because a direction has no position and must not
+be moved. That is the second half of doing normals correctly.
+
+\begin{honest}{A full 4x4 inverse, per object, per frame}
+\code{renderLit} calls \code{m4normalMatrix} once per object per frame. That is a
+complete $4\times4$ matrix inversion, the 100-line cofactor expansion in
+\file{common.js}, run 32 times every frame in JavaScript, to produce a matrix that
+for this scene is always just the rotation part of the view matrix.
+
+Every model matrix in this project is a pure translation (\code{m4translate} is
+the \emph{only} model matrix constructor called in \code{buildScene}). No object
+is ever scaled or rotated. So the normal matrix could be computed \textbf{once
+per frame} rather than 32 times, and could skip the inversion entirely. This is
+not in the README's list of improvements, and it is a better catch than the ones
+that are.
+\end{honest}
+
+% =====================================================================
+\section{Coordinate spaces: getting from a hill to a pixel}
+
+A vertex starts life as three numbers meaning ``2.4 metres east, 1.1 up, 6.0
+north of the middle of the island''. It ends life as a pixel at column 812, row
+344. Between those two facts sit five coordinate spaces and three matrices.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+% Explicit coordinates, not relative placement: the edge labels need a wide,
+% guaranteed gap between boxes or they land on top of them.
+\begin{tikzpicture}[x=1cm, y=1cm]
+\tikzset{sp/.style={box, text width=26mm}}
+\node[sp] (obj)   at (0,0)     {\textbf{Object space}\\{\scriptsize a tree at the origin,}\\{\scriptsize trunk base at $y=0$}};
+\node[sp] (world) at (6,0)     {\textbf{World space}\\{\scriptsize that tree, standing}\\{\scriptsize on the hill}};
+\node[sp] (eye)   at (12,0)    {\textbf{Eye space}\\{\scriptsize camera at the origin,}\\{\scriptsize looking down $-Z$}};
+\node[sp] (clip)  at (12,-4.2) {\textbf{Clip space}\\{\scriptsize perspective encoded,}\\{\scriptsize divide not yet done}};
+\node[sp] (ndc)   at (6,-4.2)  {\textbf{NDC}\\{\scriptsize a $-1..1$ cube,}\\{\scriptsize after dividing by $w$}};
+\node[sp] (win)   at (0,-4.2)  {\textbf{Window space}\\{\scriptsize actual pixels}};
+
+\draw[flow] (obj)   -- node[lbl, above, align=center] {model matrix\\\code{obj.model}} (world);
+\draw[flow] (world) -- node[lbl, above, align=center] {view matrix\\\code{getViewMat()}} (eye);
+\draw[flow] (eye)   -- node[lbl, right, align=left] {projection matrix\\\code{m4frustum}} (clip);
+\draw[flow] (clip)  -- node[lbl, above, align=center] {perspective divide\\hardware} (ndc);
+\draw[flow] (ndc)   -- node[lbl, above, align=center] {viewport transform\\\code{gl.viewport}} (win);
+
+\draw[dflow] (obj.north) to[out=90,in=90, looseness=0.7]
+  node[lbl, above, pos=0.5, text width=44mm, align=center]
+  {this project fuses model and view into one matrix, \code{uMV}} (eye.north);
+\end{tikzpicture}}
+\caption{The full journey. The dashed arrow shows what the code actually does:
+\code{m4mul(view, obj.model)} collapses the first two steps into one matrix,
+\code{uMV}, before anything is uploaded.}
+\end{figure}
+
+\begin{jargon}{Model, view, projection}
+Three transformations, always in this order.
+\textbf{Model} places an object in the world (this tree goes over there).
+\textbf{View} moves the world so the camera sits at the origin looking down $-Z$
+(the camera never moves; the world moves around it).
+\textbf{Projection} applies perspective, so distant things get smaller.
+\end{jargon}
+
+\begin{jargon}{Clip space, $w$, and the perspective divide}
+The vertex shader outputs a \code{vec4}: $(x,y,z,w)$. The hardware then divides
+$x$, $y$ and $z$ by $w$. That single division is what creates perspective: the
+projection matrix arranges for $w$ to come out equal to the distance from the
+camera, so far-away things get divided by a bigger number and shrink. After the
+divide, anything inside the $-1..1$ cube is on screen. This is called
+\textbf{normalized device coordinates}, or NDC.
+\end{jargon}
+
+\subsection{The view matrix, built by hand}
+
+Most projects call \code{lookAt(eye, target, up)}. This one does not; it builds
+the view matrix directly from the camera's own three axes. The conventions are
+pinned down in a comment block in \file{scene.js}, and the code matches them:
+
+\begin{lstlisting}[language=JavaScript, caption={\file{scene.js}: the convention block. Everything about the camera follows from these three lines.}]
+//   yaw=0   -> looking along -Z;  yaw+   -> turn RIGHT
+//   pitch=0 -> level;             pitch+ -> look UP
+//   roll=0  -> level;             roll+  -> tilt RIGHT (CW from camera's POV)
+\end{lstlisting}
+
+\code{camAxes()} turns those three angles into three perpendicular direction
+vectors using trigonometry alone, with no rotation matrices:
+
+\begin{lstlisting}[language=JavaScript]
+var fwd = v3norm([sy * cp, sp, -cy * cp]);   // yaw+ swings toward +X, pitch+ toward +Y
+
+var rBase = [cy, 0, sy];                     // horizontal, perpendicular to fwd's XZ shadow
+var uBase = v3norm(v3cross(rBase, fwd));
+rBase = v3cross(fwd, uBase);                 // re-derive right so all three are orthogonal
+
+var right = v3add(v3scale(rBase, cr), v3scale(uBase, -sr));   // roll: rotate right/up
+var up    = v3add(v3scale(uBase, cr), v3scale(rBase,  sr));   // around the forward axis
+\end{lstlisting}
+
+\begin{keyidea}{Why \code{rBase} is computed twice}
+The first \code{rBase} is only an approximation: it is horizontal, so it is
+perpendicular to forward's shadow on the ground, but not to forward itself once
+you are pitched up or down. So the code uses it to get a genuinely perpendicular
+\code{uBase} via a cross product, then throws the approximation away and
+re-derives \code{rBase} from \code{fwd} and \code{uBase}. After that, all three
+axes are truly mutually perpendicular. This is a hand-rolled orthogonalisation
+and it is the reason pitching to look at your feet does not skew the view.
+\end{keyidea}
+
+Then \code{getViewMat} assembles the matrix from those axes:
+
+\begin{lstlisting}[language=JavaScript]
+// row 0 = right,  row 1 = up,  row 2 = -forward   (written column-major)
+r[0] = ax.right[0];    r[4] = ax.right[1];    r[8]  = ax.right[2];
+r[1] = ax.up[0];       r[5] = ax.up[1];       r[9]  = ax.up[2];
+r[2] = -ax.forward[0]; r[6] = -ax.forward[1]; r[10] = -ax.forward[2];
+r[15] = 1;
+r[12] = -v3dot(ax.right,   cam.pos);
+r[13] = -v3dot(ax.up,      cam.pos);
+r[14] =  v3dot(ax.forward, cam.pos);
+\end{lstlisting}
+
+\begin{keyidea}{Why the rows are the axes, and why row 2 is negated}
+A view matrix answers ``given a world point, what are its coordinates in the
+camera's own frame?''. The camera's coordinate in its own ``right'' direction is
+just the dot product of the point with the right vector. Putting the axes in as
+\emph{rows} makes matrix multiplication compute exactly those three dot products.
+
+Row 2 is $-\mathrm{forward}$ because of an OpenGL convention: the camera looks down
+\textbf{negative} $Z$. So the axis that must map to $+Z$ in eye space is the one
+pointing \emph{behind} the camera.
+
+The translation column is the negative dot of each axis with the camera position,
+which subtracts the camera's own location. Sign for sign, this is exactly what
+\code{m4lookAt} in \file{common.js} does. The author wrote it out rather than call
+it, which is the whole point of the exercise.
+\end{keyidea}
+
+\subsection{The projection matrix and the frustum}
+
+\begin{jargon}{Frustum}
+A pyramid with its tip cut off. It is the volume of space the camera can actually
+see: bounded by a near plane, a far plane, and four sides. Anything outside it is
+clipped away. ``Frustum'' is just the geometric name for that shape.
+\end{jargon}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.9\textwidth}{!}{
+\begin{tikzpicture}[scale=1.1]
+\coordinate (eye) at (0,0);
+\coordinate (n1) at (2,0.85); \coordinate (n2) at (2,-0.85);
+\coordinate (f1) at (7.5,3.2); \coordinate (f2) at (7.5,-3.2);
+
+\fill[softgrey] (n1) -- (f1) -- (f2) -- (n2) -- cycle;
+\draw[draw=accent, thick] (n1) -- (f1);
+\draw[draw=accent, thick] (n2) -- (f2);
+\draw[draw=inkblue, very thick] (n1) -- (n2) node[midway, left, font=\scriptsize] {near};
+\draw[draw=inkblue, very thick] (f1) -- (f2) node[midway, right, font=\scriptsize] {far};
+
+\draw[dashed, draw=black!40] (eye) -- (n1);
+\draw[dashed, draw=black!40] (eye) -- (n2);
+\draw[dashed, draw=black!40] (eye) -- (9,0) node[right, font=\scriptsize] {$-Z$ (view direction)};
+
+\fill[inkblue] (eye) circle (2pt);
+\node[below left=1mm of eye, font=\scriptsize] {camera};
+
+\draw[<->, draw=warnred] (2.15,0) -- (2.15,0.85) node[midway, right, font=\scriptsize\color{warnred}] {top = 0.08};
+\draw[<->, draw=warnred] (2.15,0) -- (2.15,-0.85) node[midway, right, font=\scriptsize\color{warnred}] {bottom = -0.08};
+\draw[<->, draw=okgreen] (0,-1.4) -- (2,-1.4) node[midway, below, font=\scriptsize\color{okgreen}] {near = 0.1};
+\draw[<->, draw=okgreen] (0,-3.7) -- (7.5,-3.7) node[midway, below, font=\scriptsize\color{okgreen}] {far = 120};
+
+\node[font=\scriptsize, align=center] at (5,1.6) {visible\\region};
+\node[font=\scriptsize, text=black!50, align=center] at (5,4) {clipped away};
+\node[font=\scriptsize, text=black!50, align=center] at (1,2.4) {clipped away};
+\end{tikzpicture}}
+\caption{The frustum, seen from the side, with this project's default values. The
+side view shows \code{bottom} and \code{top}; a top-down view would show
+\code{left} and \code{right} at $\pm0.12$. The near and far distances are not to
+scale: far is 1200 times near.}
+\end{figure}
+
+\code{m4frustum(l, r, b, t, n, f)} in \file{common.js} builds the matrix
+directly from those six numbers:
+
+\begin{figure}[H]
+\centering
+$\left[ \begin{array}{cccc}
+\displaystyle\frac{2n}{r-l} & 0 & \displaystyle\frac{r+l}{r-l} & 0 \\[3mm]
+0 & \displaystyle\frac{2n}{t-b} & \displaystyle\frac{t+b}{t-b} & 0 \\[3mm]
+0 & 0 & -\displaystyle\frac{f+n}{f-n} & -\displaystyle\frac{2fn}{f-n} \\[3mm]
+0 & 0 & -1 & 0
+\end{array} \right]$
+\caption{The perspective projection matrix built by \code{m4frustum}. Compare
+with the source: \code{out[0]}, \code{out[5]}, \code{out[8]}, \code{out[9]},
+\code{out[10]}, \code{out[11]}, \code{out[14]}.}
+\end{figure}
+
+\begin{keyidea}{The $-1$ is the whole trick}
+Look at the bottom row: $(0,0,-1,0)$. When you multiply a point $(x,y,z,1)$ by
+this matrix, the output's $w$ component becomes $-z$. Since the camera looks down
+$-Z$, a point 20 units in front of the camera has $z=-20$, so $w=20$: the
+distance. The hardware then divides everything by $w$, so a thing twice as far
+away comes out half the size. That is perspective, and it is one $-1$ in one slot.
+
+The third row is doing something separate: squeezing the range $[n, f]$ of
+distances into the $[-1, 1]$ range that the depth test wants.
+\end{keyidea}
+
+The six sliders in the side panel write straight into the \code{frustum} object,
+and \code{getProjMat()} rebuilds this matrix from scratch every frame. That is why
+you can drag ``Far'' down and watch the world get sliced off: you are editing
+$f$ in that matrix live. Educationally, this is the single best feature of the
+project.
+
+\begin{honest}{The aspect ratio is hardcoded, and the window can lie to you}
+The default frustum is $\mathrm{left}=-0.12$, $\mathrm{right}=0.12$,
+$\mathrm{bottom}=-0.08$, $\mathrm{top}=0.08$. That is a width-to-height ratio of
+$0.24 / 0.16 = \mathbf{1.5}$ exactly.
+
+Nothing ever changes it. The resize handler at the bottom of \file{scene.js}
+updates \code{canvas.width}, \code{canvas.height} and \code{gl.viewport}, but
+\textbf{never touches the frustum}. So the moment the canvas is not exactly a
+$3{:}2$ rectangle, the image is stretched or squashed: circles become ellipses
+and the boulders go egg-shaped. On a typical 16:9 laptop with the 240-pixel side
+panel taking a bite out of the width, the canvas is nowhere near 1.5.
+
+The correct fix is one line in the resize handler and in \code{getProjMat}: scale
+\code{left} and \code{right} by \code{canvas.width / canvas.height} relative to
+the vertical bounds. It is not in the README's ``what I'd do differently'' list.
+
+There is a real tension here worth naming: the six sliders are the project's best
+teaching device, and they exist precisely \emph{because} the bounds are free
+parameters. Auto-correcting the aspect ratio would fight the sliders. The
+defensible answer is to let the sliders set the vertical bounds and the aspect
+ratio derive the horizontal ones.
+\end{honest}
+
+For the record, the default bounds give a horizontal field of view of
+$2\arctan(0.12/0.1) \approx 100.4^{\circ}$ and a vertical field of view of
+$2\arctan(0.08/0.1) \approx 77.3^{\circ}$. That is very wide, which is why the
+scene looks slightly fish-eyed at the edges even when the aspect ratio is right.
+
+% =====================================================================
+\section{Making a landscape out of sine waves}
+
+\subsection{The height function}
+
+The entire terrain comes from six lines of arithmetic:
+
+\begin{lstlisting}[language=JavaScript, caption={\file{scene.js}: the whole landscape.}]
+function heightAt(x, z) {
+    var h = 1.5 * Math.sin(x * 0.12) * Math.cos(z * 0.15);
+    h += 0.7 * Math.sin(x * 0.3 + z * 0.25);
+    h += 0.3 * Math.cos(x * 0.5) * Math.sin(z * 0.4);
+    return h;
+}
+\end{lstlisting}
+
+\begin{jargon}{Height field}
+A landscape defined as a function: give it a horizontal position, it gives back
+an altitude. It cannot express caves or overhangs (one height per spot), but it
+is enough for hills, and it makes everything else easy, because you can ask the
+terrain's height at \emph{any} point without looking anything up.
+\end{jargon}
+
+\begin{keyidea}{Octaves: why three terms and not one}
+One sine wave gives you a corrugated roof: perfectly regular, obviously fake.
+Adding several waves of different \emph{frequency} and \emph{amplitude} gives
+something that reads as natural. This project uses three:
+\begin{itemize}
+\item \textbf{Term 1}, amplitude 1.5, frequencies 0.12 and 0.15: the big rolling
+hills. Long wavelength, tall.
+\item \textbf{Term 2}, amplitude 0.7, frequencies 0.3 and 0.25: medium bumps. Note
+it uses $x$ and $z$ \emph{added inside} one sine, so its ridges run diagonally
+rather than along the axes, which hides the grid.
+\item \textbf{Term 3}, amplitude 0.3, frequencies 0.5 and 0.4: fine detail.
+\end{itemize}
+Each successive term is roughly half the height and double the frequency of the
+last. That ratio is the same idea behind fractal noise (Perlin, simplex), which
+is what a bigger project would use. Sines are the cheap, dependency-free,
+perfectly deterministic version.
+\end{keyidea}
+
+The maximum possible height is $1.5 + 0.7 + 0.3 = 2.5$. Sampled over the actual
+$41\times41$ grid the real range comes out to $-2.447$ to $+2.447$, verified by
+evaluating the function at every grid point.
+
+\begin{keyidea}{Deterministic, and therefore free}
+\code{heightAt} uses no randomness and stores nothing. That has a consequence
+that pays off three separate times: any code, anywhere, at any moment, can ask
+``how high is the ground at $(x,z)$?'' and get the answer instantly.
+\begin{itemize}
+\item \code{buildScene} uses it to sit trees, houses, boulders and walls on the
+ground.
+\item \code{updateCam} uses it every frame to stop you walking through hills.
+\item \code{genTerrain} uses it to compute smooth normals analytically.
+\end{itemize}
+Had the terrain come from a random noise texture, all three of those would have
+needed a lookup table and interpolation code.
+\end{keyidea}
+
+\subsection{Colour by altitude}
+
+\code{heightColor(h)} picks a vertex colour from the height alone: below $-0.3$ is
+brown mud; from $-0.3$ to $0.8$ is a green that lightens as it rises; above $0.8$
+is sandy rock. There is no blending at the boundary between mud and grass, so
+that transition is a hard line, whereas the grass band itself has a smooth
+gradient. Nobody notices, because the mud line sits roughly at the waterline.
+
+\subsection{From a function to triangles}
+
+\code{genTerrain(40, 40)} builds a $40\times40$ grid of cells over a 40-unit
+square, so each cell is exactly 1 unit across. Note the loop bounds: heights are
+precomputed on a $41\times41$ grid of \emph{corners} (\code{j <= res}), then the
+triangles are built over the $40\times40$ grid of \emph{cells} (\code{j < res}).
+Off-by-one errors live in exactly this gap, and the code gets it right.
+
+\begin{figure}[H]
+\centering
+\resizebox{0.92\textwidth}{!}{
+\begin{tikzpicture}[scale=2.2]
+\coordinate (p00) at (0,0);   \coordinate (p10) at (1.6,0);
+\coordinate (p01) at (0,1.6); \coordinate (p11) at (1.6,1.6);
+
+\fill[accent!18] (p00) -- (p01) -- (p10) -- cycle;
+\fill[inkblue!14] (p01) -- (p11) -- (p10) -- cycle;
+\draw[draw=inkblue, thick] (p00) -- (p01) -- (p11) -- (p10) -- cycle;
+\draw[draw=warnred, very thick] (p01) -- (p10);
+
+\foreach \p/\n/\pos in {p00/p00/below left, p10/p10/below right, p01/p01/above left, p11/p11/above right}
+  { \fill[inkblue] (\p) circle (1.4pt); \node[\pos, font=\scriptsize] at (\p) {\code{\n}}; }
+
+\node[font=\scriptsize, text=accent] at (0.45,0.55) {tri 1};
+\node[font=\scriptsize, text=inkblue] at (1.15,1.05) {tri 2};
+
+\draw[->, draw=accent, thick] (0.06,0.06) -- (0.06,0.5);
+\draw[->, draw=accent, thick] (0.06,0.5) -- (0.5,0.06);
+\draw[->, draw=accent, thick] (0.5,0.06) -- (0.06,0.06);
+
+\node[align=left, font=\scriptsize, anchor=west] at (2.2,1.35)
+  {\textbf{tri 1} pushes \code{p00, p01, p10}\\
+   \textbf{tri 2} pushes \code{p01, p11, p10}\\[2mm]
+   Both wind counter-clockwise\\ seen from above, so both\\ face upward.};
+\node[align=left, font=\scriptsize, anchor=west, text=warnred] at (2.2,0.45)
+  {The red diagonal is shared,\\ but the vertices are \emph{not}:\\
+   \code{p01} and \code{p10} are each\\ written into the buffer twice.};
+
+\draw[->, draw=black!50] (-0.35,0) -- (-0.35,1.6) node[midway, left, font=\scriptsize] {$+z$};
+\draw[->, draw=black!50] (0,-0.35) -- (1.6,-0.35) node[midway, below, font=\scriptsize] {$+x$};
+\end{tikzpicture}}
+\caption{One terrain cell becomes two triangles. Each of the 1600 cells is
+handled identically, producing $1600 \times 2 = 3200$ triangles and
+$3200 \times 3 = 9600$ vertices. Verified by running the generator.}
+\end{figure}
+
+\subsection{Analytic normals: the good idea in this project}
+
+Every terrain vertex needs a normal. The textbook way is to compute a normal for
+every triangle, then for each vertex average the normals of all triangles
+touching it. That needs a map from vertices to the triangles that share them,
+which is fiddly bookkeeping.
+
+This project sidesteps it entirely:
+
+\begin{lstlisting}[language=JavaScript, caption={\file{scene.js}, inside \code{genTerrain}: normals straight from calculus.}]
+var dx = heightAt(x + 0.01, z) - heightAt(x - 0.01, z);
+var dz = heightAt(x, z + 0.01) - heightAt(x, z - 0.01);
+sNorms[j][i] = v3norm([-dx / 0.02, 1, -dz / 0.02]);
+\end{lstlisting}
+
+\begin{jargon}{Central difference}
+A way of measuring a slope without doing calculus by hand. To find how steeply a
+function rises at a point, sample it slightly to the left and slightly to the
+right, subtract, and divide by the distance you moved. Here the samples are
+$\pm 0.01$ apart, so the distance is $0.02$, which is exactly the divisor in the
+code. It is called \emph{central} because it straddles the point rather than
+stepping off to one side, which makes it more accurate.
+\end{jargon}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[scale=1.5]
+% The sample points below sit ON the plotted curve (values computed from the same
+% expression), and on a steeply sloping stretch, so the secant actually shows a
+% slope. The two offsets are drawn far apart for legibility; in the code they are
+% only 0.01 either side.
+\draw[domain=0:4.2, smooth, variable=\x, draw=inkblue, very thick]
+  plot ({\x}, {0.75*sin(\x r*1.1) + 0.28*cos(\x r*2.4) + 1.6});
+\node[text=inkblue, font=\scriptsize, anchor=west] at (0.15,2.62) {\code{heightAt}};
+
+\coordinate (L) at (2.4, 2.203);
+\coordinate (P) at (3.0, 1.652);
+\coordinate (R) at (3.6, 0.854);
+
+\draw[draw=black!25, dashed] (L) -- (2.4,0);
+\draw[draw=black!25, dashed] (R) -- (3.6,0);
+
+\fill[warnred] (L) circle (1.3pt);
+\fill[warnred] (R) circle (1.3pt);
+\fill[inkblue] (P) circle (1.7pt);
+
+\draw[draw=warnred, thick, dashed] (L) -- (R);
+
+\draw[->, draw=okgreen, very thick] (P) -- ($(P)+(0.635,0.564)$);
+\node[font=\scriptsize, text=okgreen, anchor=west] at (3.72,2.33)
+  {normal $= [-dx,\ 1,\ -dz]$};
+\node[font=\scriptsize, text=warnred, anchor=west, text width=32mm] at (4.32,1.42)
+  {slope $= \frac{h(x{+}0.01) - h(x{-}0.01)}{0.02}$};
+
+\draw[->, draw=black!45] (0,0) -- (4.6,0) node[right, font=\scriptsize] {$x$};
+\node[font=\scriptsize, text=warnred] at (2.4,-0.28) {$x{-}0.01$};
+\node[font=\scriptsize, text=warnred] at (3.6,-0.28) {$x{+}0.01$};
+
+\node[font=\scriptsize, align=left, text=black!60, anchor=west, text width=38mm] at (0.3,0.78)
+  {the normal is perpendicular to the dashed secant: negate the gradient, put 1 in
+   the up slot, normalize};
+\end{tikzpicture}}
+\caption{Analytic normals. Sample the height function either side of the point,
+take the slope, and the perpendicular to that slope is the normal. No knowledge
+of the triangle mesh is needed at all. The two sample offsets are drawn far apart
+to be readable; the code uses $\pm0.01$. The diagram shows the $x$ direction; the
+code does the same for $z$ and combines them.}
+\end{figure}
+
+\begin{keyidea}{Why $[-dx, 1, -dz]$ is the perpendicular}
+If the ground rises steeply as you walk east ($dx$ large and positive), the
+surface tilts up toward the east, so its normal must lean back toward the
+\emph{west}: hence $-dx$. The $1$ in the middle says ``and it always has some
+upward component'', which is true for any height field, because a height field
+can never be vertical. \code{v3norm} then scales the whole thing to unit length,
+which is why the code does not need to worry about the relative sizes.
+\end{keyidea}
+
+This is genuinely better than normal-averaging for this case, and the README is
+right to be pleased with it. The one caveat: it only works because the surface
+comes from a function you can sample cheaply. It would not work for a mesh loaded
+from a file.
+
+\subsection{Flat normals for the same mesh}
+
+Alongside the smooth normals, \code{genTerrain} computes a \emph{face} normal per
+triangle with a cross product of two edges, and writes that same value to all
+three of the triangle's vertices. Both sets are kept. That is the setup for the
+next section.
+
+% =====================================================================
+\section{Flat versus smooth: the same triangles, two answers}
+
+\subsection{Non-indexed geometry}
+
+\begin{jargon}{Indexed vs non-indexed geometry}
+\textbf{Indexed}: store each unique corner once, plus a list of indices saying
+``triangle 1 uses corners 4, 7, 9''. Saves memory. \textbf{Non-indexed}
+(``expanded''): just write every triangle's three corners out in full, repeating
+shared corners. Wastes memory. This project is entirely non-indexed.
+\end{jargon}
+
+\begin{keyidea}{Why non-indexed is what makes flat shading trivial}
+Flat shading needs every vertex of a triangle to carry \emph{that triangle's}
+normal. But a shared corner belongs to several triangles at once, each with a
+different face normal, and an indexed vertex can only hold one value. So indexed
+geometry cannot do flat shading without duplicating the shared corners anyway.
+
+By expanding every vertex up front, this project makes shared corners
+non-existent: \code{p01} in the diagram above is written into the buffer twice, so
+each copy can carry a different normal. Flat shading then needs no special
+handling at all. The cost is roughly triple the vertex data, which the README
+correctly identifies.
+\end{keyidea}
+
+\subsection{\code{makeMesh}: one mesh, five buffers}
+
+Every generator ends by calling \code{makeMesh(pos, flatN, smoothN, col)}, which
+packages the arrays and additionally derives a wireframe line list:
+
+\begin{lstlisting}[language=JavaScript, caption={\file{scene.js}: expanding triangles into line segments.}]
+for (var i = 0; i < numVerts; i += 3) {
+    var i0 = i*3, i1 = (i+1)*3, i2 = (i+2)*3;
+    lines.push(pos[i0],pos[i0+1],pos[i0+2], pos[i1],pos[i1+1],pos[i1+2]);
+    lines.push(pos[i1],pos[i1+1],pos[i1+2], pos[i2],pos[i2+1],pos[i2+2]);
+    lines.push(pos[i2],pos[i2+1],pos[i2+2], pos[i0],pos[i0+1],pos[i0+2]);
+}
+\end{lstlisting}
+
+Each triangle (3 vertices) becomes 3 edges (6 vertices), so the line buffer holds
+exactly twice as many vertices as the triangle buffer. For the terrain: 9600
+triangle vertices, 19200 line vertices. Verified by running the generator.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+% Explicit coordinates: the store cylinders are taller than they look and
+% overlapped each other under relative placement.
+\begin{tikzpicture}[x=1cm, y=1cm]
+\tikzset{buf/.style={store, text width=22mm}}
+\node[box, fill=accent!12, text width=30mm] (mesh) at (0,0) {\code{makeMesh}\\{\scriptsize returns a mesh object}};
+\node[buf] (b1) at (5.4,3.8)  {\code{pos}\\{\scriptsize positions}};
+\node[buf] (b2) at (5.4,1.9)  {\code{flatN}\\{\scriptsize face normals}};
+\node[buf] (b3) at (5.4,0)    {\code{smoothN}\\{\scriptsize vertex normals}};
+\node[buf] (b4) at (5.4,-1.9) {\code{col}\\{\scriptsize colours}};
+\node[buf] (b5) at (5.4,-3.8) {\code{lines}\\{\scriptsize edge pairs}};
+
+\node[box, text width=30mm] (flat)   at (13,2.9)  {\textbf{Flat mode}\\{\scriptsize \code{mode === 1}}};
+\node[box, text width=30mm] (smooth) at (13,0.4)  {\textbf{Smooth mode}\\{\scriptsize \code{mode === 2}}};
+\node[box, text width=30mm] (wire)   at (13,-3.8) {\textbf{Wireframe}\\{\scriptsize \code{mode === 0}}};
+
+\draw[flow] (mesh) -- (b1); \draw[flow] (mesh) -- (b2); \draw[flow] (mesh) -- (b3);
+\draw[flow] (mesh) -- (b4); \draw[flow] (mesh) -- (b5);
+
+\draw[flow] (b2) -- node[lbl, above, pos=0.5] {\code{litProgram}} (flat);
+\draw[flow] (b3) -- node[lbl, above, pos=0.5] {\code{litProgram}} (smooth);
+\draw[flow] (b5) -- node[lbl, above, pos=0.5, align=center] {\code{wireProgram}\\\code{gl.LINES}} (wire);
+\draw[dflow] (b1) to[out=0,in=165] (flat);
+\draw[dflow] (b1) to[out=-10,in=155] (smooth);
+\draw[dflow] (b4) to[out=10,in=195] (flat);
+\draw[dflow] (b4) to[out=0,in=205] (smooth);
+\end{tikzpicture}}
+\caption{Five buffers per mesh, all uploaded once at load time. Switching shading
+mode never rebuilds anything: it binds a different normal buffer (flat vs smooth)
+or a different program and buffer entirely (wireframe). Dashed arrows are buffers
+shared by both lit modes.}
+\end{figure}
+
+\subsection{What the modes actually look like, and why}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.95\textwidth}{!}{
+\begin{tikzpicture}[scale=1.25]
+% FLAT
+\begin{scope}
+  \node[font=\small\bfseries, text=inkblue] at (1.5,2.9) {Flat (\code{flatBuf})};
+  \fill[accent!45] (0,0) -- (1,0.8) -- (0,1.2) -- cycle;
+  \fill[accent!22] (1,0.8) -- (2,0.2) -- (0,1.2) -- cycle;
+  \fill[accent!60] (0,0) -- (1,0.8) -- (2,0.2) -- cycle;
+  \draw[draw=inkblue] (0,0) -- (1,0.8) -- (0,1.2) -- cycle;
+  \draw[draw=inkblue] (1,0.8) -- (2,0.2) -- (0,1.2) -- cycle;
+  \foreach \a/\b/\c in {0.35/0.65/0.35, 1.0/0.75/0.25} {
+     \draw[->, draw=warnred, thick] (\a,\b) -- ++(0.1,0.55);}
+  \node[font=\scriptsize, align=center, text=black!65] at (1,-0.75)
+    {all 3 vertices of a triangle\\ share ONE normal\\ $\Rightarrow$ each facet is uniform};
+\end{scope}
+% SMOOTH
+\begin{scope}[xshift=5cm]
+  \node[font=\small\bfseries, text=inkblue] at (1.5,2.9) {Smooth (\code{smoothBuf})};
+  \shade[left color=accent!60, right color=accent!15] (0,0) -- (1,0.8) -- (0,1.2) -- cycle;
+  \shade[left color=accent!15, right color=accent!45] (1,0.8) -- (2,0.2) -- (0,1.2) -- cycle;
+  \draw[draw=inkblue] (0,0) -- (1,0.8) -- (0,1.2) -- cycle;
+  \draw[draw=inkblue] (1,0.8) -- (2,0.2) -- (0,1.2) -- cycle;
+  \foreach \p in {(0,0), (1,0.8), (0,1.2), (2,0.2)} {
+     \draw[->, draw=okgreen, thick] \p -- ++(0.14,0.6);}
+  \node[font=\scriptsize, align=center, text=black!65] at (1,-0.75)
+    {each VERTEX has its own normal\\ the rasterizer interpolates between them\\ $\Rightarrow$ facets vanish};
+\end{scope}
+% WIRE
+\begin{scope}[xshift=10cm]
+  \node[font=\small\bfseries, text=inkblue] at (1.5,2.9) {Wireframe (\code{lineBuf})};
+  \fill[black!88] (-0.25,-0.3) rectangle (2.3,1.5);
+  \draw[draw=white, thick] (0,0) -- (1,0.8) -- (0,1.2) -- cycle;
+  \draw[draw=white, thick] (1,0.8) -- (2,0.2) -- (0,1.2) -- cycle;
+  \node[font=\scriptsize, align=center, text=black!65] at (1,-0.75)
+    {\code{gl.LINES} over the edge list\\ no normals, no lighting\\ one flat colour};
+\end{scope}
+\end{tikzpicture}}
+\caption{The three modes drawn from identical position data. The only thing that
+changes is which normal buffer is bound, or which program runs.}
+\end{figure}
+
+\begin{keyidea}{Why flat shading makes facets and smooth shading does not}
+The rasterizer \emph{always} interpolates varyings. It cannot be switched off.
+So how does flat shading get hard-edged facets from a stage that always blends?
+
+Because interpolating between three \emph{identical} values gives you that value
+back. When all three vertices carry the same face normal, every fragment in that
+triangle receives that same normal, and the whole facet is lit uniformly. The
+neighbouring triangle carries a different normal, so it is lit differently, and
+the boundary between them is a visible crease.
+
+Smooth shading feeds three \emph{different} normals in, so the interpolation
+actually does something: each fragment gets a normal blended from the corners,
+and the lighting varies continuously across the triangle and across the boundary
+into the next one. Same hardware, same shader, different input.
+\end{keyidea}
+
+% =====================================================================
+\section{The primitive generators}
+
+Four generators build everything that is not terrain. All of them share the same
+pattern: walk around in a loop, emit triangles, compute both a face normal and a
+smooth normal for each.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{llll}
+\toprule
+\textbf{Generator} & \textbf{Used for} & \textbf{Smooth normals are} & \textbf{Count} \\
+\midrule
+\code{genBox}      & walls, house bodies & copies of the flat normals & 4 + 3 \\
+\code{genCylinder} & tree trunks & radial, so the trunk looks round & 6 \\
+\code{genCone}     & foliage, house roofs & radial and tilted & 12 + 3 \\
+\code{genSphere}   & boulders & the position itself, normalized & 3 \\
+\bottomrule
+\end{tabular}
+\caption{Who builds what. 32 objects total, confirmed by replaying
+\code{buildScene}'s calls.}
+\end{table}
+
+\begin{keyidea}{\code{genBox} deliberately has no smooth normals}
+Look at the last line of \code{genBox}: \code{makeMesh(pos, flatN, flatN.slice(), col)}.
+The smooth normals are a \emph{copy of the flat ones}. That is correct and
+intentional: a box should have sharp edges. If its corners had averaged normals,
+the cube would look like an inflated pillow in smooth mode. Switching to smooth
+shading therefore does nothing at all to the houses and walls, which is exactly
+right. The \code{.slice()} matters: without it, both buffers would alias the same
+array.
+\end{keyidea}
+
+\begin{keyidea}{How a sphere gets perfect smooth normals for free}
+In \code{genSphere}, the smooth normal at a vertex is \code{v3norm(v00)}: the
+vertex position itself, normalized. This is not an approximation. For a sphere
+centred at the origin, the direction from the centre to any surface point
+\emph{is} the surface normal there, exactly. It works only because the sphere is
+generated at the origin and then moved into place by a separate model matrix.
+\end{keyidea}
+
+\subsection{The cone, doing double duty}
+
+\code{genCone} is called with two very different segment counts:
+
+\begin{itemize}
+\item \code{genCone(lR, lH, 8, leafCol)} with 8 segments: an octagonal cone, used
+twice per tree, stacked, for foliage.
+\item \code{genCone(hs[0]*0.8, hs[1]*0.6, 4, roofCol)} with \textbf{4} segments:
+a cone with only four sides is a square pyramid. Used as a house roof.
+\end{itemize}
+
+That reuse is a genuinely nice trick. The execution has a problem.
+
+\begin{honest}{The house roofs are diamonds, and the README describes a rotation that does not exist}
+The README says houses are ``a box for walls plus a 4-segment cone \emph{rotated}
+into a pyramid roof''. There is no rotation. \code{buildScene} calls:
+\begin{lstlisting}[language=JavaScript]
+uploadMesh(genCone(hs[0]*0.8, hs[1]*0.6, 4, roofCol),
+    m4translate(hp[0], y + hs[1], hp[2]));
+\end{lstlisting}
+The model matrix is \code{m4translate} and nothing else. No \code{m4rotY} appears
+anywhere in \file{scene.js} (see section~\ref{sec:dead}: \code{m4rotY} is dead
+code).
+
+This matters because of where \code{genCone} puts its base vertices. It steps
+around the circle at angles $0^{\circ}, 90^{\circ}, 180^{\circ}, 270^{\circ}$,
+which places the square's four \textbf{corners} directly on the $\pm X$ and
+$\pm Z$ axes. The house walls from \code{genBox} are axis-aligned, so their
+\textbf{faces} are on those axes. The roof is therefore rotated 45 degrees
+relative to the house: a diamond sitting on a square.
+
+It also overhangs badly. For house 0, \code{genBox(3, 3, 4)} gives half-extents of
+1.5 in $x$ and 2.0 in $z$, while the roof radius is $3 \times 0.8 = 2.4$. So the
+roof corners stick out 2.4 units from the centre in the four diagonal-facing
+directions while the walls only reach 1.5. Verified by evaluating the generator's
+base ring.
+
+The fix is one line: a $45^{\circ}$ rotation about $Y$, which is exactly what the
+dead \code{m4rotY} does, composed with \code{m4mul}. The infrastructure to fix it
+is already sitting unused in \file{common.js}. Either fix the code or fix the
+README sentence; right now they disagree, and the code wins.
+\end{honest}
+
+\begin{honest}{Degenerate triangles at the poles of every sphere}
+\code{genSphere} steps $\theta$ from $0$ to $\pi$ in rings. At $\theta = 0$ the
+sphere formula gives the same point (the north pole) for every value of $\phi$.
+So the entire top ring of ``quads'' has two coincident corners, and half of each
+becomes a zero-area triangle. Same at the south pole.
+
+Measured by running the generator:
+\begin{itemize}
+\item \code{genSphere(0.5, 8, 10)}, a boulder: 160 triangles, of which
+\textbf{20 are degenerate}.
+\item The sky dome, \code{genSphere}-style at 16 rings by 24 segments: 768
+triangles, of which \textbf{48 are degenerate}.
+\end{itemize}
+Zero-area triangles rasterize to nothing, so this is invisible rather than
+broken. It is still 12.5\% of every boulder's triangle budget spent on nothing,
+and their flat normal is \code{v3norm([0,0,0])}, which returns \code{[0,0,0]}
+thanks to the guard in \code{v3norm}. Without that guard this would be a page full
+of \code{NaN}. The standard fix is to emit triangles rather than quads for the
+two polar rings.
+\end{honest}
+
+\begin{honest}{A stale debugging note left in the source}
+\code{genSphere} carries the comment
+\code{// NOTE: firefox was giving weird artifacts when rings < 6}.
+Nothing in the code guards against \code{rings < 6}, no caller passes fewer than
+8, and there is no explanation of what the artifacts were or whether the issue
+was ever understood. As written it is a note-to-self that an interviewer will
+read as ``there is a bug here I never diagnosed''. Either investigate it, add the
+guard, or delete the comment.
+\end{honest}
+
+% =====================================================================
+\section{Winding, culling, and a real bug}
+\label{sec:winding}
+
+\subsection{How the GPU decides which way a triangle faces}
+
+\begin{jargon}{Winding order and back-face culling}
+A triangle has two sides. The GPU decides which one you are looking at purely
+from the \emph{order} its three vertices appear on screen: counter-clockwise
+means you are seeing its front, clockwise means its back. This is called the
+\textbf{winding order}. With \code{gl.enable(gl.CULL\_FACE)}, back-facing
+triangles are thrown away before they are ever drawn, which roughly halves the
+work for any closed shape, because you can never see the inside of a solid object
+anyway. \file{scene.js} enables culling in \code{init()}, and WebGL's defaults are
+counter-clockwise means front, cull the back.
+\end{jargon}
+
+The key consequence: a triangle has \emph{two} independent notions of which way it
+faces, and they must agree.
+
+\begin{enumerate}
+\item Its \textbf{geometric} facing, from the right-hand rule on its vertex order:
+$(v_1 - v_0) \times (v_2 - v_0)$. The GPU uses this, and only this, for culling.
+\item Its \textbf{declared} normal, the value in the normal buffer. The fragment
+shader uses this, and only this, for lighting.
+\end{enumerate}
+
+Nothing forces these to match. If they disagree, the GPU culls a face you meant
+to see, or lights a face as though it pointed the other way.
+
+\subsection{Checking every generator}
+
+Rather than trust the code, each generator was executed and every triangle's
+geometric normal was compared against its declared normal.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Generator} & \textbf{Triangles} & \textbf{Agree} & \textbf{Disagree} & \textbf{Degenerate} \\
+\midrule
+\code{genBox(1,1,1)}            & 12   & 12   & \textbf{0}  & 0 \\
+\code{genCylinder(.12,1.2,8)}   & 32   & 16   & \textbf{16} & 0 \\
+\code{genCone(.8,1.8,8)}        & 16   & 8    & \textbf{8}  & 0 \\
+\code{genCone(2.4,1.8,4)}       & 8    & 4    & \textbf{4}  & 0 \\
+\code{genSphere(.5,8,10)}       & 160  & 140  & 0           & 20 \\
+\code{genTerrain(40,40)}        & 3200 & 3200 & 0           & 0 \\
+\bottomrule
+\end{tabular}
+\caption{Sign of (geometric normal $\cdot$ declared normal) for every triangle
+each generator emits. Measured, not assumed.}
+\end{table}
+
+Terrain, boxes and spheres are perfect. Cylinders and cones are exactly half
+wrong. Narrowing to one segment shows precisely which triangles:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{llll}
+\toprule
+\textbf{Triangle} & \textbf{Geometric normal} & \textbf{Declared normal} & \textbf{Dot} \\
+\midrule
+cylinder side tri 1 & $[0.92, 0.00, 0.38]$ & $[0.92, 0.00, 0.38]$ & $+1.00$ \\
+cylinder side tri 2 & $[0.92, 0.00, 0.38]$ & $[0.92, 0.00, 0.38]$ & $+1.00$ \\
+cylinder top cap    & $[0.00, -1.00, 0.00]$ & $[0.00, 1.00, 0.00]$ & $\mathbf{-1.00}$ \\
+cylinder bottom cap & $[0.00, 1.00, 0.00]$ & $[0.00, -1.00, 0.00]$ & $\mathbf{-1.00}$ \\
+\midrule
+cone side           & $[0.85, 0.38, 0.35]$ & $[0.85, 0.38, 0.35]$ & $+1.00$ \\
+cone base           & $[0.00, 1.00, 0.00]$ & $[0.00, -1.00, 0.00]$ & $\mathbf{-1.00}$ \\
+\bottomrule
+\end{tabular}
+\caption{The sides are exactly right. Every cap and base is exactly inverted.}
+\end{table}
+
+\begin{honest}{Every cylinder cap and every cone base is wound backwards}
+This is a real bug, not a style point, and it is not in the README.
+
+The sides of both primitives are constructed so that their winding and their
+computed \code{faceNorm} agree by definition, because \code{faceNorm} is derived
+from the same cross product the GPU uses. They are correct.
+
+The caps are not. They are written as \code{(centre, p1, p0)} for the bottom and
+\code{(centre, p3, p2)} for the top, with normals hardcoded as \code{[0,-1,0]} and
+\code{[0,1,0]}. The hardcoded normals express the author's intent and are right.
+The winding contradicts them:
+
+\begin{lstlisting}[language=JavaScript]
+// bottom cap: centre, p1, p0 -> right-hand rule gives +Y, but bn says -Y
+pos.push(0,0,0, ...p1, ...p0);
+var bn = [0,-1,0];
+\end{lstlisting}
+
+Consequences, in the order you would notice them:
+\begin{itemize}
+\item \textbf{Tree foliage is hollow from below.} A foliage cone's base is wound
+to face \emph{up}, so from underneath it is back-facing and culled. The cone's
+own sides are also back-facing from the inside and culled. Stand under a tree,
+look straight up, and you see through the foliage to the sky. This is visible in
+the running application.
+\item \textbf{Trunk caps are inverted}, but both are hidden (the top by the
+foliage, the bottom by the ground), so nothing shows.
+\item \textbf{House roof bases} are wound to face up, i.e. into the roof cavity,
+so they are culled from below, which is where the house is. Also invisible in
+practice, because the walls are in the way.
+\item \textbf{If culling were disabled}, the lighting on all of these would be
+visibly wrong, because the declared normals point opposite to the visible
+surface.
+\end{itemize}
+
+The fix is to swap two arguments in each of the three \code{pos.push} calls. The
+telling detail is that this bug is \emph{invisible almost everywhere by luck}:
+every affected face happens to be hidden by something else, except the foliage
+base. That is exactly the kind of bug worth being able to explain, because
+``I found it by checking the winding of every triangle against its declared
+normal rather than by looking at the screen'' is a much better answer than ``it
+looked fine''.
+\end{honest}
+
+% =====================================================================
+\section{The four shader programs}
+
+\file{scene.js} defines four complete vertex/fragment pairs, compiled at startup
+by \code{initShaders}.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=4mm]
+\node[box, fill=accent!12] (lit) {\code{litProgram}\\{\scriptsize \code{litVS} + \code{litFS}}};
+\node[box, right=12mm of lit] (wire) {\code{wireProgram}\\{\scriptsize \code{wireVS} + \code{wireFS}}};
+\node[box, right=12mm of wire] (sky) {\code{skyProgram}\\{\scriptsize \code{skyVS} + \code{skyFS}}};
+\node[box, right=12mm of sky] (water) {\code{waterProgram}\\{\scriptsize \code{waterVS} + \code{waterFS}}};
+
+\node[extbox, below=12mm of lit, text width=30mm] (litd) {terrain, trees,\\houses, rocks, walls\\{\scriptsize Phong + fog}\\{\scriptsize 32 draw calls}};
+\node[extbox, below=12mm of wire, text width=30mm] (wired) {every object's edges\\{\scriptsize no lighting}\\{\scriptsize \code{gl.LINES}}\\{\scriptsize 32 draw calls}};
+\node[extbox, below=12mm of sky, text width=30mm] (skyd) {the dome\\{\scriptsize vertex colour only}\\{\scriptsize \code{depthMask(false)}}\\{\scriptsize culling off}};
+\node[extbox, below=12mm of water, text width=30mm] (waterd) {the water sheet\\{\scriptsize Phong + fog + alpha}\\{\scriptsize blending on}\\{\scriptsize culling off}};
+
+\draw[flow] (lit)--(litd); \draw[flow] (wire)--(wired);
+\draw[flow] (sky)--(skyd); \draw[flow] (water)--(waterd);
+
+\node[lbl, below=3mm of litd, text width=32mm] {used when \code{mode} is 1 or 2};
+\node[lbl, below=3mm of wired, text width=32mm] {used when \code{mode} is 0};
+\node[lbl, below=3mm of skyd, text width=32mm] {skipped in wireframe};
+\node[lbl, below=3mm of waterd, text width=32mm] {skipped in wireframe};
+\end{tikzpicture}}
+\caption{The four programs and what each draws.}
+\end{figure}
+
+\subsection{\code{initShaders}: the smallest interesting file}
+
+28 lines, and it does the one thing that matters: it checks for errors.
+
+\begin{lstlisting}[language=JavaScript, caption={\file{initShaders.js}, condensed.}]
+var vShader = gl.createShader(gl.VERTEX_SHADER);
+gl.shaderSource(vShader, vSrc);
+gl.compileShader(vShader);
+if (!gl.getShaderParameter(vShader, gl.COMPILE_STATUS)) {
+    console.error("Vertex shader error:", gl.getShaderInfoLog(vShader));
+    return null;
+}
+// ... same for the fragment shader ...
+gl.attachShader(prog, vShader); gl.attachShader(prog, fShader);
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { /* ... */ return null; }
+\end{lstlisting}
+
+\begin{keyidea}{Why the error checks are not optional}
+\code{gl.compileShader} does not throw and does not return anything. If your GLSL
+has a typo, the call silently succeeds and you get a black screen with no
+message. The \emph{only} way to find out is to ask
+\code{gl.getShaderParameter(..., gl.COMPILE\_STATUS)} and then read
+\code{gl.getShaderInfoLog()}. Every WebGL beginner loses an evening to this
+exactly once. This file is the lesson, encoded.
+\end{keyidea}
+
+\begin{honest}{\code{initShaders} returns \code{null} and nobody checks}
+On failure it logs and returns \code{null}. In \code{init()}, all four return
+values are assigned and \textbf{none are tested}. A compile failure therefore
+produces \code{gl.useProgram(null)} at draw time and a cascade of GL errors,
+rather than a clear message. Minor, since the shaders do compile, but it is the
+kind of thing worth noticing before an interviewer does. The shaders are also
+never deleted after linking (\code{gl.deleteShader}), which leaks them for the
+page's lifetime; harmless here, sloppy in general.
+\end{honest}
+
+\subsection{The lit program, line by line}
+
+This is the one that matters. First the vertex shader:
+
+\begin{lstlisting}[language=GLSL, caption={\code{litVS}: runs once per vertex.}]
+attribute vec3 aPos;
+attribute vec3 aNorm;
+attribute vec3 aCol;
+uniform mat4 uMV;
+uniform mat4 uP;
+uniform mat4 uNorm;
+varying vec3 vN;
+varying vec3 vPos;
+varying vec3 vCol;
+void main() {
+    vec4 mv = uMV * vec4(aPos, 1.0);
+    vPos = mv.xyz;
+    vN = normalize((uNorm * vec4(aNorm, 0.0)).xyz);
+    vCol = aCol;
+    gl_Position = uP * mv;
+}
+\end{lstlisting}
+
+Five lines, each doing exactly one job:
+
+\begin{enumerate}
+\item \code{vec4(aPos, 1.0)} promotes the position to 4 components with a $1$,
+which is what makes the translation part of the matrix apply. Multiplying by
+\code{uMV} lands the vertex in eye space.
+\item \code{vPos = mv.xyz} hands the \emph{eye-space} position to the fragment
+shader. The fragment shader needs this for both the specular highlight and the
+fog.
+\item \code{vec4(aNorm, 0.0)} promotes the normal with a $0$, which cancels the
+translation column: directions must not be moved, only rotated.
+\item \code{vCol = aCol} passes the colour straight through, to be interpolated.
+\item \code{gl\_Position = uP * mv} applies projection. This output is mandatory.
+\end{enumerate}
+
+\begin{keyidea}{Why lighting happens in eye space}
+The lighting maths needs to know where the viewer is, for the specular highlight.
+In eye space the viewer is at the origin, by definition. So the direction from a
+surface point to the eye is simply \code{normalize(-vPos)}: no camera position
+uniform needed. Likewise, distance-to-camera for the fog is just
+\code{length(vPos)}. Both fall out for free from choosing eye space, which is why
+\code{vPos} carries the eye-space position and not the world-space one.
+\end{keyidea}
+
+Now the fragment shader, which is where the picture actually gets made:
+
+\begin{lstlisting}[language=GLSL, caption={\code{litFS}: runs once per pixel.}]
+precision mediump float;
+varying vec3 vN;
+varying vec3 vPos;
+varying vec3 vCol;
+uniform vec3 uLightDir;
+uniform vec3 uFogCol;
+uniform float uFogNear;
+uniform float uFogFar;
+void main() {
+    vec3 n = normalize(vN);
+    float diff = max(dot(n, uLightDir), 0.0);
+    vec3 vd = normalize(-vPos);
+    vec3 ref = reflect(-uLightDir, n);
+    float spec = pow(max(dot(vd, ref), 0.0), 24.0);
+    vec3 amb = vec3(0.18);
+    vec3 c = vCol * (amb + vec3(0.85) * diff) + vec3(1.0) * spec * 0.2;
+    //c = n * 0.5 + 0.5; // debug normals
+    float dist = length(vPos);
+    float fog = clamp((dist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
+    c = mix(c, uFogCol, fog);
+    gl_FragColor = vec4(c, 1.0);
+}
+\end{lstlisting}
+
+\begin{jargon}{\code{precision mediump float}}
+Mandatory in every WebGL 1.0 fragment shader: there is no default float precision
+and the shader will not compile without this line. \code{mediump} means roughly
+16-bit floats, which is plenty for colours and is faster on phones.
+\end{jargon}
+
+\begin{keyidea}{Why \code{normalize(vN)} again, when the vertex shader already normalized it}
+Because interpolation breaks normalization. Take two unit vectors pointing 60
+degrees apart and average them: the result points nicely between them but is
+\emph{shorter} than 1. The rasterizer interpolates each component independently
+and has no idea it is handling a direction. So a fragment halfway between two
+vertices gets a normal that is the right direction but the wrong length, and
+lighting maths on a non-unit normal gives the wrong brightness. Re-normalizing
+per fragment is the fix, and it is what makes this ``Phong shading'' rather than
+the cheaper ``Gouraud shading''.
+\end{keyidea}
+
+\subsubsection{The Phong reflection model}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[scale=1.7]
+\fill[softgrey] (-2.2,-0.35) rectangle (2.2,0);
+\draw[draw=inkblue, very thick] (-2.2,0) -- (2.2,0);
+\coordinate (P) at (0,0);
+\fill[inkblue] (P) circle (1.6pt);
+\node[below=1mm of P, font=\scriptsize] {surface point};
+
+% Short symbol-only labels: the code names live in the annotation column, so
+% nothing here can grow rightward into it.
+\draw[->, draw=okgreen, very thick] (P) -- (0,1.5) node[above, font=\scriptsize, text=okgreen] {$N$};
+\draw[->, draw=warnred, very thick] (P) -- (-1.15,1.15) node[above left, font=\scriptsize, text=warnred] {$L$};
+\draw[->, draw=accent, very thick] (P) -- (1.15,1.15) node[above right, font=\scriptsize, text=accent] {$R$};
+\draw[->, draw=black!70, very thick] (P) -- (1.6,0.75) node[right, font=\scriptsize] {$V$};
+
+\draw[draw=black!35] (-0.4,0.4) arc (135:90:0.57);
+\node[font=\scriptsize, text=black!55] at (-0.32,0.62) {$\theta$};
+\draw[draw=accent!60] (0.55,0.55) arc (45:25:0.78);
+\node[font=\scriptsize, text=accent] at (0.85,0.5) {$\alpha$};
+
+\node[align=left, font=\scriptsize, anchor=north west, text=black!70] at (-2.2,-0.5)
+  {$N$ = \code{n} \quad $L$ = \code{uLightDir}\\
+   $R$ = \code{reflect(-uLightDir, n)}\\
+   $V$ = \code{normalize(-vPos)}};
+
+\node[align=left, font=\scriptsize, anchor=west, text width=62mm] at (2.9,1.15)
+  {\textbf{diffuse} $= \max(N \cdot L, 0)$\\
+   $\cos\theta$: how square-on the light hits.
+   \code{max(...,0)} stops back-facing light from making negative colour.};
+\node[align=left, font=\scriptsize, anchor=west, text width=62mm] at (2.9,0.1)
+  {\textbf{specular} $= \max(V \cdot R, 0)^{24}$\\
+   $\cos^{24}\alpha$: bright only when your eye is near the mirror direction. The
+   exponent 24 is the shininess: higher means a tighter, harder highlight.};
+\node[align=left, font=\scriptsize, anchor=west, text width=62mm] at (2.9,-0.95)
+  {\textbf{ambient} $= 0.18$\\
+   a flat fudge standing in for all the light that bounced off everything else.
+   Without it, shadowed sides are pure black.};
+\end{tikzpicture}}
+\caption{The Phong reflection model, which is the whole of \code{litFS}'s
+lighting. Three terms, added.}
+\end{figure}
+
+\begin{lstlisting}[language=GLSL]
+vec3 c = vCol * (amb + vec3(0.85) * diff) + vec3(1.0) * spec * 0.2;
+\end{lstlisting}
+
+Read that as: the object's own colour, dimmed by (ambient plus diffuse), plus a
+\emph{white} highlight on top. The highlight is added rather than multiplied and
+is not tinted by \code{vCol}, which is physically right for a shiny dielectric:
+the glint on a green leaf is white, not green.
+
+\begin{jargon}{\code{reflect(-uLightDir, n)}}
+A built-in GLSL function that bounces a vector off a surface, like light off a
+mirror. The minus sign is there because \code{uLightDir} points \emph{toward} the
+light, and \code{reflect} expects a vector pointing \emph{at} the surface. Getting
+that sign wrong puts the highlight on the wrong side of the object, which is one
+of the classic first-shader bugs. This code gets it right.
+\end{jargon}
+
+\begin{keyidea}{The light is directional, and never moves}
+\code{uLightDir} is set once from \code{lightDir = v3norm([0.6, 1.0, 0.8])} and is
+never updated. It is a \textbf{directional light}: infinitely far away, so every
+point in the scene receives light from the same direction, like the sun. That is
+why there is no light \emph{position} anywhere in the code, only a direction.
+
+Note what is missing: \code{lightDir} is in \textbf{world space}, but it is
+compared against \code{n}, which is in \textbf{eye space}. Strictly these are
+different spaces and the light should be transformed by the view matrix too. The
+practical effect is that the sun is glued to the camera and turns with you, so
+the lighting on a hillside changes as you turn your head. It looks plausible, and
+in a fixed-camera scene nobody would ever notice, but it is not what a
+directional light is supposed to do. This is worth knowing before someone asks.
+\end{keyidea}
+
+\subsubsection{Fog}
+
+\begin{lstlisting}[language=GLSL]
+float dist = length(vPos);
+float fog = clamp((dist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);
+c = mix(c, uFogCol, fog);
+\end{lstlisting}
+
+\begin{keyidea}{Linear fog in three lines}
+\code{dist} is the distance from the eye (free, because we are in eye space).
+The middle line rescales that distance so that \code{uFogNear} (15) maps to 0 and
+\code{uFogFar} (55) maps to 1, and \code{clamp} pins anything outside to the ends.
+\code{mix(a, b, t)} blends: at $t=0$ you get the lit colour, at $t=1$ you get pure
+fog colour, in between a proportional mix.
+
+Fog is doing two jobs. It looks atmospheric, and it hides the far clip plane: the
+far plane is at 120, the fog is total at 55, so geometry has already faded to
+solid sky colour long before it would pop out of existence. The clear colour is
+also set to \code{fogCol}, so fogged-out geometry blends seamlessly into empty
+sky. That is a deliberate and correct choice.
+\end{keyidea}
+
+\subsection{The wireframe program}
+
+Four lines of vertex shader, two of fragment shader. No normals, no lighting, one
+uniform colour. \code{renderWireframe} draws \code{obj.lineBuf} with
+\code{gl.LINES}, and \code{render()} sets a near-black clear colour
+(\code{0.08, 0.08, 0.12}) instead of the fog colour, so pale lines read against a
+dark background. In wireframe mode the sky and water passes are skipped entirely.
+
+\subsection{The sky program}
+
+The sky dome is a sphere of radius 50, vertex-coloured by \code{skyGrad(ny)},
+which takes the vertex's normalized height ($-1$ at the bottom, $+1$ at the top)
+and returns one of three bands: deep blue up high, a pale haze near the horizon,
+and a dull grey-brown below. The fragment shader does nothing but output the
+interpolated colour, so the gradient is entirely the rasterizer's interpolation
+doing the work.
+
+\begin{keyidea}{Three tricks make a sphere behave like a sky}
+\begin{enumerate}
+\item \textbf{It follows you.} \code{renderSky} sets the model matrix to
+\code{m4translate(cam.pos[0], cam.pos[1], cam.pos[2])} every frame, so the dome is
+always centred on the camera. You can never approach it or reach its edge, which
+is what makes it read as ``infinitely far'' rather than ``a big ball''.
+\item \textbf{It does not write depth.} \code{gl.depthMask(false)} lets the dome
+be drawn but stops it recording how far away it is. It is drawn first, so
+everything drawn afterwards passes the depth test regardless and paints over it.
+This is what puts it behind everything without needing it to actually be behind
+anything.
+\item \textbf{Culling is off.} \code{gl.disable(gl.CULL\_FACE)} because you are
+\emph{inside} the sphere, seeing its far wall from the wrong side. Without this,
+every triangle you could see would be culled and the sky would be invisible.
+\end{enumerate}
+Both state changes are restored at the end of the function, which is the
+discipline the README rightly calls out.
+\end{keyidea}
+
+\begin{honest}{The sky can be sliced away with the Far slider}
+The dome has radius 50 and is centred on the camera, so it always sits exactly 50
+units away. The Far slider ranges from 10 to 300. Drag it below 50 and the entire
+sky is clipped out of existence, leaving the flat clear colour. Not a bug exactly,
+since the fog colour and the clear colour match closely enough that it is hard to
+notice, but it is an unhandled interaction between two features. Similarly, the
+camera's ceiling of $y = 25$ exists solely to keep you inside the dome, and the
+comment says as much: \code{// dont go above skybox basically}.
+\end{honest}
+
+% =====================================================================
+\section{Water}
+
+\subsection{The setup}
+
+\code{genWaterGrid()} builds a flat $40\times40$ grid of cells spanning 42 units,
+at $y = -0.25$. Two details are worth naming. The water is 42 units across while
+the terrain is 40, so it deliberately overhangs the edge and you never see the
+sheet end. And its position buffer is created with \code{gl.DYNAMIC\_DRAW} rather
+than \code{gl.STATIC\_DRAW}:
+
+\begin{jargon}{\code{STATIC\_DRAW} vs \code{DYNAMIC\_DRAW}}
+A hint to the driver about how you intend to use a buffer. \code{STATIC\_DRAW}
+means ``uploaded once, drawn many times'', so the driver may put it in memory
+that is fast to read and slow to write. \code{DYNAMIC\_DRAW} means ``rewritten
+often'', so it goes somewhere that is cheaper to update. It is only a hint, but
+getting it wrong on a buffer you rewrite 60 times a second is a real performance
+cost. Every other buffer in this project uses \code{STATIC\_DRAW} via
+\code{mkBuf}; water is the one exception, and correctly so.
+\end{jargon}
+
+\subsection{The animation}
+
+\code{updateWater(t)} runs every frame, recomputes every vertex height from three
+layered sine waves, and pushes the result to the GPU:
+
+\begin{lstlisting}[language=JavaScript]
+function waveH(x, z, t) {
+    return 0.08 * Math.sin(x * 0.5 + t * 1.2) +
+           0.05 * Math.cos(z * 0.7 + t * 0.9) +
+           0.03 * Math.sin((x + z) * 0.3 + t * 1.8);
+}
+\end{lstlisting}
+
+Same octave idea as \code{heightAt}, with a time term added inside each sine so
+the pattern travels. The three waves have different speeds (1.2, 0.9, 1.8), so
+they drift out of phase and the surface never visibly repeats.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=5mm]
+\node[box] (tick) {\code{tick(t)}};
+\node[box, right=10mm of tick] (upd) {\code{updateWater(elapsed)}};
+\node[box, right=10mm of upd, text width=32mm] (loop) {rebuild a plain JS array\\{\scriptsize 1600 cells $\times$ 18 floats}\\{\scriptsize = 28{,}800 floats}};
+\node[box, right=10mm of loop, text width=30mm] (fa) {\code{new Float32Array(pos)}\\{\scriptsize 115 KB allocated,}\\{\scriptsize every single frame}};
+\node[store, right=10mm of fa] (gpu) {\code{bufferSubData}\\{\scriptsize overwrite in place}};
+
+\draw[flow] (tick)--(upd); \draw[flow] (upd)--(loop); \draw[flow] (loop)--(fa); \draw[flow] (fa)--(gpu);
+
+\node[extbox, below=11mm of fa, text width=44mm] (gc) {garbage collector\\{\scriptsize two throwaway objects per frame,}\\{\scriptsize 120 per second, forever}};
+\draw[dflow] (loop) to[out=-90,in=180] (gc);
+\draw[dflow] (fa) -- (gc);
+
+\node[extbox, below=11mm of gpu, text width=32mm] (nb) {\code{normBuf} is NOT updated\\{\scriptsize still all $[0,1,0]$}};
+\draw[dflow] (gpu) -- (nb);
+\end{tikzpicture}}
+\caption{The per-frame water update. The two dashed paths are the two problems:
+the allocation churn, and the normals nobody told about the waves.}
+\end{figure}
+
+\begin{honest}{The README's float count is wrong: it is 28,800, not 19,000}
+The README says \code{updateWater} pushes ``roughly 19,000 floats into a plain JS
+array''. Counted from the code and confirmed by running it, the real figure is
+\textbf{28,800}.
+
+The arithmetic: \code{waterRes} is 40, so there are $40 \times 40 = 1600$ cells.
+Each cell pushes two triangles, six vertices, three floats each: $1600 \times 6
+\times 3 = 28{,}800$.
+
+The likely origin of the error is instructive. $1600 \times 4 \times 3 = 19{,}200$,
+which is the count you get if you assume four \emph{unique corners} per cell.
+But the geometry is non-indexed and fully expanded, so each cell emits six
+vertices, not four: the shared diagonal is written twice. The README's number is
+the indexed count for a mesh that is not indexed. The mistake is a 50\%
+understatement of the project's most-cited performance cost, and it is worth
+correcting before it is quoted in an interview.
+
+At 28,800 floats the per-frame \code{Float32Array} is 115,200 bytes. At 60 fps
+that is roughly 6.9 MB of garbage per second, plus the JS array it was built
+from.
+\end{honest}
+
+\begin{honest}{The water's normals never move, so the waves are not really lit}
+This is the more interesting defect, and it is nowhere in the README.
+
+\code{genWaterGrid} fills \code{normBuf} with \code{[0, 1, 0]} for every vertex:
+straight up, as for a flat sheet. \code{updateWater} then calls
+\code{bufferSubData} on \code{posBuf} \textbf{and only \code{posBuf}}. The normal
+buffer is never touched again for the life of the page.
+
+So the vertices move up and down, but every fragment is lit as though the water
+were perfectly flat. \code{waterFS} computes a diffuse term and a specular
+highlight with shininess 32 from a normal that is a lie. The consequence is that
+the wave crests get no brightening, the troughs get no darkening, and the
+specular highlight sits as a single static sheen rather than glittering along the
+moving crests, which is the entire visual reason to animate water.
+
+You can still see the waves, via their silhouette against the shore and the
+parallax as you move, so the effect is not invisible. But 28,800 floats per frame
+are being spent on geometry whose main payoff, the shading, is thrown away.
+
+The fix is the same fix as for the allocation problem, which makes this
+doubly worth knowing: displace the vertices in the \textbf{vertex shader} from a
+time uniform. \code{waveH} is a sum of sines, so its analytic derivative is a sum
+of cosines: the correct normal can be computed in closed form in the shader, for
+free, at every vertex, with no CPU work and no per-frame upload at all. That
+single change removes the 6.9 MB/s of garbage \emph{and} fixes the lighting. The
+README identifies the first half of this prize and misses the second.
+\end{honest}
+
+% =====================================================================
+\section{The camera, input, and the frame loop}
+
+\subsection{\code{updateCam}}
+
+\begin{lstlisting}[language=JavaScript, caption={\file{scene.js}: movement follows the view.}]
+if (keys["w"] || keys["W"]) cam.pos = v3add(cam.pos, v3scale(ax.forward, moveStep));
+if (keys["d"] || keys["D"]) cam.pos = v3add(cam.pos, v3scale(ax.right,   moveStep));
+if (keys[" "])              cam.pos = v3add(cam.pos, v3scale(ax.up,      moveStep));
+\end{lstlisting}
+
+Movement is along the camera's own basis vectors, which is why \code{W} walks
+where you are looking rather than always north. Note \code{moveStep = cam.speed *
+dt}: multiplying by the frame time is what makes movement speed independent of
+frame rate.
+
+\begin{jargon}{Delta time (\code{dt})}
+The number of seconds since the last frame. Every movement is multiplied by it,
+so a machine running at 30 fps takes twice the distance per frame as one running
+at 60 fps and both end up in the same place after one second. Without this, the
+game runs at different speeds on different computers.
+\end{jargon}
+
+Then the constraints:
+
+\begin{lstlisting}[language=JavaScript]
+var bound = 19;
+cam.pos[0] = Math.max(-bound, Math.min(bound, cam.pos[0]));
+cam.pos[2] = Math.max(-bound, Math.min(bound, cam.pos[2]));
+var minY = heightAt(cam.pos[0], cam.pos[2]) + 1.7;
+if (cam.pos[1] < minY) cam.pos[1] = minY;
+if (cam.pos[1] > 25) cam.pos[1] = 25;
+cam.pitch = Math.max(-Math.PI/2 + 0.05, Math.min(Math.PI/2 - 0.05, cam.pitch));
+cam.yaw  = cam.yaw  % (2 * Math.PI);
+cam.roll = cam.roll % (2 * Math.PI);
+\end{lstlisting}
+
+\begin{keyidea}{Four constraints, four different reasons}
+\begin{itemize}
+\item \textbf{$\pm19$ on x and z}: keeps you inside the walls. The walls are at
+$\pm20$ and are 0.3 thick, so they span 19.85 to 20.15. A bound of 19 stops you
+well short: there is no collision detection, just a box you cannot leave.
+\item \textbf{$y \geq \mathrm{heightAt}(x,z) + 1.7$}: this is the whole ``walking''
+illusion. Every frame, ask the height function where the ground is and stand 1.7
+units above it. Because \code{heightAt} is a pure function, this costs three sine
+calls and no data structure. It is a floor, not a collision test: you can fly
+freely above the terrain, you simply cannot sink into it.
+\item \textbf{Pitch clamped just shy of $\pm90^{\circ}$}: at exactly straight up,
+\code{cp = cos(pitch)} is 0, forward becomes $[0, \pm1, 0]$, and the cross product
+with the horizontal \code{rBase} degenerates. The 0.05 radian margin is what stops
+\code{camAxes} producing a zero vector and the view matrix collapsing. This is
+gimbal lock, avoided by refusing to reach it.
+\item \textbf{Yaw and roll wrapped with \code{\%}}: purely to stop the numbers
+growing without bound over a long session, which would eventually cost float
+precision.
+\end{itemize}
+\end{keyidea}
+
+\subsection{Input}
+
+Keyboard state goes into a \code{keys} map on keydown/keyup, and is read in
+\code{updateCam} rather than acted on in the handler. That is the right design:
+it makes held keys work, makes diagonal movement possible, and keeps movement
+tied to \code{dt}.
+
+\begin{jargon}{Pointer lock}
+A browser API that hides the cursor and stops it hitting the edge of the screen,
+delivering raw mouse \emph{movement} instead of a position. It is what every
+first-person application needs and it can only be requested from a real user
+click, which is why the page says ``click canvas to capture mouse''. The
+\code{mousemove} handler reads \code{e.movementX} and \code{e.movementY}, which
+only mean anything while locked, hence the \code{if (!pointerLocked) return}
+guard.
+\end{jargon}
+
+The sliders are wired by \code{bindSlider(id, callback)}, which attaches an
+\code{input} listener, calls the callback with the parsed value, and updates the
+matching readout element by convention (\code{id + "V"}). Small, and the one piece
+of real abstraction in the file.
+
+\subsection{The frame loop}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.98\textwidth}{!}{
+\begin{tikzpicture}[node distance=6mm]
+\node[box] (raf) {\code{requestAnimationFrame(tick)}};
+\node[box, below=of raf] (dt) {\code{dt = min((t - lastT)/1000, 0.05)}\\{\scriptsize \code{elapsed += dt}}};
+\node[box, below=of dt] (cam) {\code{updateCam(dt)}\\{\scriptsize move, rotate, clamp}};
+\node[box, below=of cam] (wat) {\code{updateWater(elapsed)}\\{\scriptsize 28,800 floats to the GPU}};
+\node[dec, below=10mm of wat] (m) {\code{mode}\\\code{=== 0}?};
+
+\node[box, left=22mm of m] (wire) {\code{renderWireframe}\\{\scriptsize dark clear colour}\\{\scriptsize 32 draw calls}};
+\node[box, right=22mm of m, text width=34mm] (lit) {\code{renderSky}\\then \code{renderLit}\\then \code{renderWater}\\{\scriptsize 34 draw calls}};
+
+\node[box, below=26mm of m] (hud) {\code{updateHUD()}\\{\scriptsize innerHTML, every frame}};
+
+\draw[flow] (raf)--(dt); \draw[flow] (dt)--(cam); \draw[flow] (cam)--(wat); \draw[flow] (wat)--(m);
+\draw[flow] (m) -- node[lbl, above] {yes} (wire);
+\draw[flow] (m) -- node[lbl, above] {no} (lit);
+\draw[flow] (wire) |- (hud);
+\draw[flow] (lit) |- (hud);
+\draw[flow] (hud.west) -- ++(-4.6,0) |- node[lbl, left, pos=0.25, align=center] {loop\\forever} (raf.west);
+\end{tikzpicture}}
+\caption{One frame. The order matters: water is updated before rendering, and the
+sky is drawn before the lit geometry so that depth-mask trick works.}
+\end{figure}
+
+\begin{keyidea}{Why the sky is drawn first and the water last}
+\textbf{Sky first} because it does not write depth. It paints the whole screen,
+then everything drawn after it passes the depth test trivially and covers it up.
+Drawn last, it would paint over the entire scene.
+
+\textbf{Water last} because it is transparent. Blending mixes the incoming
+fragment with what is already in the framebuffer, so whatever should show
+\emph{through} the water must already be drawn. Draw water before the terrain and
+it would blend against empty sky, and the lake bed would then be drawn on top of
+it, opaque.
+
+This ordering is the correct manual solution to transparency in a scene with one
+transparent surface. It does not generalise: with two overlapping transparent
+objects you would have to sort them back to front, and this code has no sorting.
+\end{keyidea}
+
+\begin{honest}{Small frame-loop defects}
+\begin{itemize}
+\item \code{dt} is clamped to 0.05 s, which correctly stops a huge jump after the
+tab is backgrounded. But \code{elapsed += dt} accumulates the \emph{clamped}
+value, so on any machine dipping below 20 fps the water's clock silently runs
+slow relative to the wall clock. Harmless here; a real bug in anything
+synchronised.
+\item \code{lastT} starts at 0, so the very first frame computes \code{dt} from
+the page-load timestamp: a large value, immediately clamped to 0.05. Benign by
+accident.
+\item \code{updateHUD} rewrites \code{innerHTML} 60 times a second, forcing the
+browser to re-parse a string into DOM nodes every frame. Setting
+\code{textContent} on a few cached spans would cost a fraction of it. Nobody will
+notice at this scale, but it is unnecessary work in the hot loop.
+\item The resize handler guards \code{if (!canvas) return} but then calls
+\code{gl.viewport}. If \code{WebGLUtils.setupWebGL} failed, \code{canvas} is set
+but \code{gl} is \code{null}, so resizing the window throws on every event. The
+guard checks the wrong variable.
+\end{itemize}
+\end{honest}
+
+% =====================================================================
+\section{Per-frame cost, measured}
+
+Replaying \code{buildScene}'s exact sequence of generator calls gives the real
+scene inventory:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lr}
+\toprule
+\textbf{Quantity} & \textbf{Value} \\
+\midrule
+Objects in \code{objects[]} & 32 \\
+\quad terrain & 1 \\
+\quad boundary walls & 4 \\
+\quad houses (body + roof) & 6 \\
+\quad trees (trunk + 2 foliage cones) & 18 \\
+\quad boulders & 3 \\
+Triangle vertices, all objects & 12{,}516 \\
+Wireframe line vertices, all objects & 25{,}032 \\
+GPU buffers allocated & 160 (5 per object) \\
+Static mesh data & $\approx$ 0.86 MB \\
+\midrule
+Draw calls per frame, lit modes & 34 (1 sky + 32 lit + 1 water) \\
+Draw calls per frame, wireframe & 32 \\
+\code{m4mul} calls per frame & 34 \\
+$4\times4$ matrix inversions per frame & 33 \\
+Floats uploaded per frame (water) & 28{,}800 \\
+\bottomrule
+\end{tabular}
+\caption{Measured by executing the generators outside the browser. Tree
+dimensions are randomised per load, but the vertex \emph{counts} are not, so
+these figures are stable.}
+\end{table}
+
+\begin{honest}{Uniform and attribute locations are looked up every frame}
+The README admits this one, and it is real. Every frame, \code{renderLit} calls
+\code{gl.getUniformLocation} five times and \code{gl.getAttribLocation} three
+times; \code{renderWater} calls them ten times between them; \code{renderSky} four.
+That is 22 lookups per frame, each a string-keyed query into the driver, when all
+22 values are fixed from the moment the program links.
+
+The proper fix is to cache them in an object at init. It is perhaps fifteen lines.
+The reason it does not matter here is that 22 lookups against 34 draw calls is
+noise; the reason it would matter is that the pattern scales with the number of
+programs and uniforms, not the number of objects, so it is a habit that quietly
+becomes expensive.
+
+The deeper point, worth making in an interview: this is the same class of mistake
+as the water allocation and the per-object matrix inversion. All three are
+``doing setup work in the render loop''. Naming the class is better than listing
+the three instances.
+\end{honest}
+
+% =====================================================================
+\section{Honest assessment}
+
+\subsection{What is genuinely good}
+
+\begin{itemize}
+\item \textbf{The analytic normals.} Deriving terrain normals from the central
+difference of the height function, instead of averaging face normals, is the
+right call and is cleanly done. The README is right to be proud of it.
+\item \textbf{The frustum sliders.} Exposing all six frustum bounds as live
+sliders is an excellent teaching device and the reason \code{m4frustum} was
+chosen over the more convenient \code{m4perspective}. It turns an abstract matrix
+into something you can poke.
+\item \textbf{The state discipline.} \code{renderSky} and \code{renderWater} each
+set and then restore \code{depthMask}, \code{CULL\_FACE} and \code{BLEND}. WebGL
+is a global state machine and this is exactly the right pattern.
+\item \textbf{The camera conventions comment.} Three lines pinning down what yaw,
+pitch and roll mean, and handlers that provably match them. This is what stops
+sign errors becoming a week of guesswork.
+\item \textbf{The five-buffer mesh.} Carrying flat and smooth normals for the same
+positions makes the mode switch a single \code{bindBuffer}. Wasteful of memory,
+and a good trade for what it buys.
+\item \textbf{\code{initShaders} checks its errors.} Silent shader failure is the
+canonical WebGL beginner trap, and this code does not fall into it.
+\end{itemize}
+
+\subsection{The defects, ranked}
+
+\begin{enumerate}
+\item \textbf{The aspect ratio is hardcoded to 1.5} and never responds to the
+canvas. This is the most visible flaw: the scene is geometrically distorted on
+essentially every real window size. Not in the README.
+\item \textbf{Every cylinder cap and cone base is wound backwards}, verified
+triangle by triangle. Mostly hidden by luck; visible as hollow foliage seen from
+below. Not in the README.
+\item \textbf{The water's normals are never updated}, so the waves are
+geometrically present but not lit. 28,800 floats per frame buy a silhouette. Not
+in the README.
+\item \textbf{The house roofs are diamonds}, rotated 45 degrees against their
+walls and overhanging by 60\%. The README claims a rotation that is not in the
+code.
+\item \textbf{The README's water float count is wrong} by 50\% (19,000 claimed,
+28,800 actual), because it counts indexed vertices for a non-indexed mesh.
+\item \textbf{The README's dead-code count is wrong} by a factor of five (two
+claimed, ten actual).
+\item \textbf{A full matrix inversion per object per frame}, for a scene whose
+model matrices are all pure translations.
+\item \textbf{Per-frame uniform and attribute lookups.} The README owns this one.
+\item \textbf{Degenerate polar triangles} in every sphere and the sky dome: 20 and
+48 respectively.
+\item \textbf{Directional light is in world space but used in eye space}, so the
+sun turns with the camera.
+\item \textbf{Minor}: \code{initShaders} return values unchecked, shaders never
+deleted, resize handler guards the wrong variable, \code{elapsed} accumulates
+clamped \code{dt}, \code{updateHUD} rewrites \code{innerHTML} every frame.
+\end{enumerate}
+
+\subsection{Code hygiene}
+
+\begin{honest}{Commented-out debug code, left in four places}
+\begin{itemize}
+\item \code{//var debugMode = false;} at the top of \file{scene.js}: declared,
+commented, never referenced anywhere.
+\item \code{//c = n * 0.5 + 0.5; // debug normals} inside \code{litFS}. This one
+is actually a useful trick worth understanding rather than deleting: normals run
+$-1..1$ and colours run $0..1$, so $n \times 0.5 + 0.5$ remaps a normal into a
+colour and paints the surface by its facing direction. It is the standard way to
+\emph{see} whether your normals are right. Given the winding bug in
+section~\ref{sec:winding}, this line is the exact tool that would have caught it.
+\item \code{//console.log("terrain verts: ...")} in \code{buildScene} and
+\code{//console.log("pitch=...")} in \code{updateCam}.
+\item \code{// TODO: maybe make walls taller so you cant see over them} in
+\code{buildScene}.
+\end{itemize}
+None of it breaks anything. All of it is visible to anyone reading the file, and
+a commented-out line with no explanation invites the question ``why is this
+here?'', which is a question you do not want to be answering in an interview
+about a project you are showcasing.
+\end{honest}
+
+\begin{honest}{\code{var v3} shadows the global \code{v3()} function}
+Inside \code{genBox}:
+\begin{lstlisting}[language=JavaScript]
+var v0 = face[0], v1 = face[1], v2 = face[2], v3 = face[3], n = face[4];
+\end{lstlisting}
+\code{v3} is also a global function in \file{common.js}. Within \code{genBox} the
+local wins, so any call to \code{v3(x,y,z)} inside that function would throw
+``v3 is not a function''. It never does, and \code{v3()} is dead code anyway
+(section~\ref{sec:dead}), so this is harmless today. It is a live tripwire for the
+next person who edits \code{genBox}, and it is the sort of thing that only exists
+because everything is a global.
+\end{honest}
+
+\begin{honest}{The 961-line file}
+The README calls this out and is right. \file{scene.js} holds the height field,
+five mesh generators, four GLSL programs, the sky, the water, the camera, the
+input handling, the HUD and the render loop. There are no modules because there
+is no build step, and there is no build step because avoiding one was part of the
+point. That is a coherent position, but ES modules have needed no build step in
+browsers for years: \code{<script type="module">} with \code{import} would have
+split this file at zero cost to the ``no dependencies'' claim. That is the
+strongest available answer if asked why it was not split.
+\end{honest}
+
+\subsection{Reproducibility}
+
+\code{buildScene} jitters each tree with \code{Math.random()}, so the scene is
+slightly different on every reload. The README identifies this and proposes a
+seeded PRNG. Worth adding that the counts are unaffected: only the trunk height,
+trunk radius, foliage height and foliage radius vary. Vertex counts, object
+counts and every figure in this document are stable across reloads.
+
+% =====================================================================
+\section{How the claims in this document were verified}
+
+Nothing here rests on reading alone. The following were checked by execution:
+
+\begin{itemize}
+\item \textbf{Winding vs declared normals.} \file{common.js} and the pure
+generator functions from \file{scene.js} were loaded into Node.js (they touch no
+DOM and no GL). Every triangle each generator emits had its right-hand-rule
+normal computed from its three positions and compared, by dot product sign,
+against its declared flat normal. That produced the tables in
+section~\ref{sec:winding}, including the exact count of 16 of 32 cylinder
+triangles and 8 of 16 cone triangles.
+\item \textbf{Vertex and object counts.} \code{buildScene}'s exact sequence of
+generator calls was replayed to count objects (32), triangle vertices (12,516) and
+line vertices (25,032).
+\item \textbf{The water float count.} Counted from the loop structure
+($1600 \times 6 \times 3 = 28{,}800$) and cross-checked against the README's
+19,000, whose likely derivation ($1600 \times 4 \times 3 = 19{,}200$) was
+identified.
+\item \textbf{Terrain height range.} \code{heightAt} was sampled at all $41\times41$
+grid corners, giving $-2.447$ to $+2.447$ against the theoretical bound of
+$\pm2.5$.
+\item \textbf{The roof orientation.} \code{genCone}'s base ring was evaluated at
+4 segments, confirming vertices at $(\pm2.4, 0)$ and $(0, \pm2.4)$ against
+\code{genBox} half-extents of 1.5 and 2.0.
+\item \textbf{Degenerate triangles.} Counted by zero-area test: 20 in
+\code{genSphere(0.5, 8, 10)}, 48 in the 16-by-24 sky dome.
+\item \textbf{Dead code.} Every \file{common.js} export was counted for literal
+occurrences in \file{scene.js}, disambiguating the false positive where
+\code{rad(} matches inside \code{skyGrad(}.
+\item \textbf{Frustum aspect and field of view.} Computed from the default bounds:
+ratio exactly 1.5, horizontal FOV $100.4^{\circ}$, vertical $77.3^{\circ}$.
+\end{itemize}
+
+\begin{keyidea}{What was not verified}
+The application was not run in a browser, so nothing here rests on observing the
+rendered image. Claims about what the bugs \emph{look like} on screen (hollow
+foliage from below, egg-shaped boulders on a non-1.5 canvas, a static sheen on the
+water) are \textbf{inferred} from the code and the pipeline's documented
+behaviour, and are labelled as such. The underlying facts they are inferred from
+(the winding signs, the fixed frustum, the untouched normal buffer) are all
+measured. To confirm the visual consequences, open \file{index.html}, stand under
+a tree, and look up.
+\end{keyidea}
+
+% =====================================================================
+\section{Glossary}
+
+\begin{description}[leftmargin=0pt, style=nextline]
+\item[Attribute] Per-vertex shader input, read from a buffer.
+\item[Back-face culling] Discarding triangles whose winding shows you their back.
+\item[Buffer (VBO)] A block of GPU memory holding vertex data.
+\item[Central difference] Estimating a slope by sampling either side of a point.
+\item[Clip space] The vertex shader's output space, before the perspective divide.
+\item[Column-major] Storing a matrix one column at a time. WebGL requires it.
+\item[Delta time] Seconds since the last frame; multiply movement by it.
+\item[Depth test / depth mask] Hiding what is behind; and whether to record depth at all.
+\item[Diffuse] Light scattered equally in all directions; $\max(N \cdot L, 0)$.
+\item[Directional light] A light infinitely far away, with a direction but no position.
+\item[Eye space] Coordinates relative to the camera, which sits at the origin looking down $-Z$.
+\item[Flat shading] One normal per triangle, giving visible facets.
+\item[Fragment] A candidate pixel produced by the rasterizer.
+\item[Frustum] The truncated pyramid of space the camera can see.
+\item[GLSL] The C-like language shaders are written in.
+\item[Gouraud shading] Lighting computed per vertex and interpolated. Not what this project does.
+\item[Height field] A landscape as a function from $(x,z)$ to altitude.
+\item[Homogeneous coordinates] The fourth component that lets a matrix express translation and perspective.
+\item[Interpolation] The rasterizer blending varyings across a triangle.
+\item[NDC] Normalized device coordinates: the $-1..1$ cube after the perspective divide.
+\item[Non-indexed geometry] Writing every triangle's corners in full, repeating shared ones.
+\item[Normal] A unit vector perpendicular to a surface.
+\item[Normal matrix] The inverse transpose of the model-view matrix; keeps normals perpendicular.
+\item[Octave] One term in a sum of waves at increasing frequency and decreasing amplitude.
+\item[Phong shading] Interpolating normals and re-normalizing per fragment. What this project does.
+\item[Pointer lock] Browser API delivering raw mouse movement with the cursor hidden.
+\item[Rasterizer] The fixed hardware stage turning triangles into fragments.
+\item[Shader] A program that runs on the GPU.
+\item[Specular] The mirror-like highlight; $\max(V \cdot R, 0)^{\mathrm{shininess}}$.
+\item[Uniform] A shader input constant for a whole draw call.
+\item[Varying] A value passed from vertex shader to fragment shader, interpolated on the way.
+\item[Vertex] A corner of a triangle, carrying a bundle of values.
+\item[Winding order] The screen-space order of a triangle's vertices; determines which side you see.
+\end{description}
+
+\end{document}
